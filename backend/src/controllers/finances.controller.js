@@ -11,6 +11,7 @@ const { getProvider, OPERATEURS } = require('../services/paiement.service');
 const { envoyerNotificationAuto } = require('./notifications.controller');
 const { envoyerSMS } = require('../services/sms.service');
 const { grilleApplicable, calculerSituation, numeroRecu, dateISO, enLettres } = require('../services/finances.calcul');
+const { capacitesDe, sousRoleDe, TOUS } = require('../middleware/finance.access');
 
 const LABELS_MODE = {
   especes: 'Espèces', virement: 'Virement bancaire', cheque: 'Chèque',
@@ -37,10 +38,9 @@ const wrap = (nom, fn) => async (req, res) => {
 };
 const nombre = (v) => Number(v) || 0;
 
-// Rôles : l'administration voit tout ; le personnel de caisse encaisse et clôture sa caisse.
-const ROLES_ADMIN = ['admin', 'direction'];
-const ROLES_CAISSE = [...ROLES_ADMIN, 'caissier', 'scolarite', 'comptable', 'comptabilite'];
-const estAdmin = (req) => ROLES_ADMIN.includes(req.user?.role);
+// Droits : ils viennent du SOUS-RÔLE (voir middleware/finance.access.js).
+// req.capacites est rempli par exiger() sur les routes protégées.
+const estAdmin = (req) => (req.capacites || []).includes('clotures');
 const jourValide = (d) => (/^\d{4}-\d{2}-\d{2}$/.test(String(d || '')) ? String(d) : new Date().toISOString().slice(0, 10));
 const qui = (req) => String(req.user?.email || req.user?.nom || req.user?.id || '');
 
@@ -127,7 +127,11 @@ async function parentALEnfant(userId, etudiantId) {
 // Étudiant concerné par la requête : l'étudiant lui-même, son parent, ou l'admin.
 async function etudiantAutorise(req, etudiantId) {
   const role = req.user.role;
-  if (ROLES_CAISSE.includes(role)) return trouverEtudiant(req.etablissementId, etudiantId);
+  if (role === 'admin' || role === 'direction') {
+    // Personnel de l'administration : seulement si son sous-rôle touche aux étudiants ou aux reçus.
+    const caps = await capacitesDe(req.user);
+    return caps.includes('recu') || caps.includes('etudiants') ? trouverEtudiant(req.etablissementId, etudiantId) : null;
+  }
   if (role === 'parent') return (await parentALEnfant(req.user.id, etudiantId)) ? trouverEtudiant(req.etablissementId, etudiantId) : null;
   const moi = await etudiantDeUser(req);
   return moi && String(moi.id) === String(etudiantId) ? moi : null;
@@ -635,7 +639,13 @@ const MESSAGE_BLOCAGE = "L'accès à vos notes et bulletins est suspendu : votre
 // ═══ CAISSE : droits, journée de caisse, clôture, journal ══════════════════
 const getDroits = wrap('getDroits', async (req, res) => {
   const role = req.user?.role;
-  res.json({ success: true, role, admin: ROLES_ADMIN.includes(role), caisse: ROLES_CAISSE.includes(role) });
+  const capacites = await capacitesDe(req.user);
+  const sous = await sousRoleDe(req.user);
+  res.json({
+    success: true, role, sous_role: sous, capacites,
+    admin: capacites.length === TOUS.length,        // tout : Responsable Finance / Super Admin
+    caisse: capacites.includes('encaisser'),
+  });
 });
 
 const SQL_CAISSE_DU_JOUR = `FROM finance_versements v JOIN etudiants e ON e.id = v.etudiant_id

@@ -746,7 +746,315 @@ const getVersements = wrap('getVersements', async (req, res) => {
     nb: ok.length, par_mode: parMode, tronque: r.rows.length >= 1000 });
 });
 
+
+// ═══ INSCRIPTION D'UN ÉTUDIANT PAR LA FINANCE ═══════════════════════════════
+// L'étudiant est inscrit ET son premier paiement (au moins les frais d'inscription
+// de la grille) est enregistré dans la même demande. Seul le Responsable Finance
+// (capacité « remises ») peut accorder une dérogation (bourse, cas particulier).
+
+async function fraisParType(etab, annee, { filiere_id, domaine, niveau }, type) {
+  const grilles = await chargerGrilles(etab, annee);
+  const faux = { id: null, filiere_id: filiere_id || null, domaine: domaine || null, niveau: niveau || null };
+  return grilles.filter((g) => g.type === type && g.actif !== false && grilleApplicable(g, faux))
+    .reduce((t, g) => t + nombre(g.montant_total), 0);
+}
+const fraisInscription = (etab, annee, crit) => fraisParType(etab, annee, crit, 'inscription');
+
+const getOptionsInscription = wrap('getOptionsInscription', async (req, res) => {
+  const f = await pool.query('SELECT id, nom, domaine FROM filieres WHERE etablissement_id = $1 ORDER BY nom', [req.etablissementId]);
+  res.json({ success: true, annee: await anneeCourante(req), filieres: f.rows });
+});
+
+const getFraisInscription = wrap('getFraisInscription', async (req, res) => {
+  const annee = await anneeCourante(req);
+  const f = await pool.query('SELECT id, domaine FROM filieres WHERE id::text = $1 AND etablissement_id = $2',
+    [String(req.query.filiere_id || ''), req.etablissementId]);
+  if (!f.rows[0]) return res.json({ success: true, annee, montant: 0, inscription: 0, scolarite: 0 });
+  const crit = { filiere_id: f.rows[0].id, domaine: f.rows[0].domaine, niveau: req.query.niveau || null };
+  const [inscription, scolarite] = await Promise.all([
+    fraisParType(req.etablissementId, annee, crit, 'inscription'),
+    fraisParType(req.etablissementId, annee, crit, 'scolarite')]);
+  res.json({ success: true, annee, montant: inscription, inscription, scolarite });
+});
+
+// Appelle une fonction de contrôleur existante (req/res simulés) et récupère sa réponse.
+function appeler(fn, req, extra) {
+  return new Promise((resolve) => {
+    let status = 200;
+    const faux = { headersSent: false, status(c) { status = c; return this; },
+      json(b) { this.headersSent = true; resolve({ status, body: b }); return this; } };
+    Promise.resolve(fn({ body: {}, params: {}, query: {}, headers: req.headers, etablissementId: req.etablissementId, user: req.user, ...extra }, faux))
+      .catch(() => resolve({ status: 500, body: { success: false, message: 'Erreur serveur.' } }));
+  });
+}
+
+// Journal des inscriptions (table finance_inscriptions). Ne bloque jamais l'inscription si la table manque.
+async function noterInscription(req, d) {
+  try {
+    await pool.query(
+      `INSERT INTO finance_inscriptions (etablissement_id, etudiant_id, annee_academique, type, filiere_nom, niveau,
+         frais_inscription, frais_scolarite, montant_verse, mode, versement_id, derogation, motif_derogation, statut, observation, enregistre_par)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+      [req.etablissementId, d.etudiant_id, d.annee, d.type, d.filiere_nom || null, d.niveau || null,
+        nombre(d.frais_inscription), nombre(d.frais_scolarite), nombre(d.montant_verse), d.mode || null,
+        d.versement_id || null, d.derogation === true, d.motif || null, d.statut || 'payee', d.observation || null, qui(req)]);
+  } catch (e) { console.error('[finances.noterInscription] table finance_inscriptions absente ?', e.message); }
+}
+
+// Appelle la création d'étudiant existante (etudiants.controller) et récupère sa réponse.
+function creerEtudiantExistant(req, donnees) {
+  const { inscrireEtudiant } = require('./etudiants.controller');
+  return new Promise((resolve) => {
+    let status = 200;
+    const faux = { status(c) { status = c; return this; }, json(b) { resolve({ status, body: b }); return this; } };
+    inscrireEtudiant({ body: donnees, etablissementId: req.etablissementId, user: req.user, query: {}, headers: req.headers }, faux)
+      .catch(() => resolve({ status: 500, body: { success: false, message: "Erreur lors de l'inscription." } }));
+  });
+}
+
+const inscrireAvecPaiement = wrap('inscrireAvecPaiement', async (req, res) => {
+  const e = (req.body && req.body.etudiant) || {};
+  const p = (req.body && req.body.paiement) || {};
+  const caps = req.capacites || [];
+  const nomFiliere = String(e.filiere || '').trim();
+  if (!nomFiliere) return res.status(400).json({ success: false, message: 'Filière requise.' });
+  const f = await pool.query('SELECT id, domaine FROM filieres WHERE LOWER(TRIM(nom)) = LOWER($1) AND etablissement_id = $2',
+    [nomFiliere, req.etablissementId]);
+  if (!f.rows[0]) return res.status(400).json({ success: false, message: `Filière « ${nomFiliere} » introuvable.` });
+
+  const annee = /^\d{4}\D+\d{4}$/.test(String(p.annee || '')) ? String(p.annee) : await anneeCourante(req);
+  const crit = { filiere_id: f.rows[0].id, domaine: f.rows[0].domaine, niveau: e.niveau };
+  const frais = await fraisInscription(req.etablissementId, annee, crit);
+  const fraisSco = await fraisParType(req.etablissementId, annee, crit, 'scolarite');
+  const montant = nombre(p.montant);
+  const mode = p.mode || 'especes';
+  if (!(montant >= 0)) return res.status(400).json({ success: false, message: 'Montant invalide.' });
+  if (!MODES_MANUELS.includes(mode)) return res.status(400).json({ success: false, message: 'Mode de paiement invalide.' });
+  if (montant > 0 && ['virement', 'cheque'].includes(mode) && !String(p.reference || '').trim()) {
+    return res.status(400).json({ success: false, message: mode === 'cheque' ? 'Le numéro du chèque est obligatoire.' : 'La référence du virement est obligatoire.' });
+  }
+  const derogation = p.derogation === true;
+  if (montant < frais) {
+    if (!derogation) {
+      return res.status(409).json({ success: false, code: 'FRAIS_MINIMUM', frais,
+        message: `Les frais d'inscription (${frais} FCFA) doivent être payés pour inscrire l'étudiant.` });
+    }
+    if (!caps.includes('remises')) {
+      return res.status(403).json({ success: false, message: 'Seul le Responsable Finance peut accorder une dérogation.' });
+    }
+    if (!String(p.motif_derogation || '').trim()) {
+      return res.status(400).json({ success: false, message: 'Le motif de la dérogation est obligatoire.' });
+    }
+  }
+
+  // 1) Création du compte (même contrôles que l'ancienne inscription).
+  const cree = await creerEtudiantExistant(req, e);
+  if (cree.status !== 201 || !cree.body || cree.body.success === false) {
+    return res.status(cree.status >= 400 ? cree.status : 500).json(cree.body || { success: false, message: "Erreur lors de l'inscription." });
+  }
+  const etu = cree.body.etudiant || {};
+
+  // 2) Premier paiement. S'il échoue, on retire le compte (sinon : compte sans paiement).
+  let versement = null;
+  if (montant > 0) {
+    const note = ["Frais d'inscription", derogation && montant < frais ? `Dérogation : ${String(p.motif_derogation).trim()}` : null,
+      p.note ? String(p.note).trim() : null].filter(Boolean).join(' — ');
+    try {
+      const r = await pool.query(
+        `INSERT INTO finance_versements (etablissement_id, etudiant_id, annee_academique, montant, mode, reference, note, statut, enregistre_par, confirmed_at, canal)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,'reussi',$8,NOW(),'caisse') RETURNING *`,
+        [req.etablissementId, etu.id, annee, montant, mode, p.reference || null, note, qui(req)]);
+      versement = r.rows[0];
+      versement.numero_recu = await creerRecu({ query: (sql, prm) => pool.query(sql, prm) }, versement.id, annee);
+    } catch (err) {
+      console.error('[finances.inscrireAvecPaiement] paiement', err);
+      let retire = true;
+      try {
+        if (versement) await pool.query('DELETE FROM finance_versements WHERE id = $1', [versement.id]);
+        await pool.query('DELETE FROM parent_etudiants WHERE etudiant_id = $1', [etu.id]).catch(() => {});
+        await pool.query('DELETE FROM etudiants WHERE id = $1', [etu.id]);
+        await pool.query('DELETE FROM users WHERE id = $1', [etu.userId]);
+      } catch (e2) { retire = false; console.error('[finances.inscrireAvecPaiement] retrait', e2.message); }
+      return res.status(500).json({ success: false,
+        message: retire ? "Le paiement n'a pas pu être enregistré : l'inscription a été annulée. Réessayez."
+          : `Le compte ${cree.body.matricule} a été créé mais le paiement a échoué : enregistrez-le depuis la fiche de l'étudiant.` });
+    }
+    notifierPaiement({ id: etu.id, user_id: etu.userId }, montant).catch(() => {});
+  }
+  await noterInscription(req, { etudiant_id: etu.id, annee, type: 'nouvelle', filiere_nom: nomFiliere, niveau: e.niveau,
+    frais_inscription: frais, frais_scolarite: fraisSco, montant_verse: montant, mode, versement_id: versement ? versement.id : null,
+    derogation: derogation && montant < frais, motif: p.motif_derogation, observation: p.note, statut: montant > 0 ? 'payee' : 'en_attente' });
+
+  res.status(201).json({ success: true, matricule: cree.body.matricule, etudiant: etu, frais_inscription: frais,
+    derogation: derogation && montant < frais, versement_id: versement ? versement.id : null,
+    numero_recu: versement ? versement.numero_recu : null, montant_paye: montant,
+    notifications: cree.body.notifications || null });
+});
+
+
+// ═══ PAGE « INSCRIPTIONS & RÉINSCRIPTIONS » ═════════════════════════════════
+const getInscriptionsResume = wrap('getInscriptionsResume', async (req, res) => {
+  const etab = req.etablissementId;
+  const annee = await anneeCourante(req);
+  let nouveaux = 0; let verse = 0; let attendu = 0; let attenteLignes = 0; let recentes = [];
+  try {
+    const k = await pool.query(
+      `SELECT type, COUNT(*) AS n, COALESCE(SUM(montant_verse),0) AS verse, COALESCE(SUM(frais_inscription),0) AS frais,
+              SUM(CASE WHEN statut = 'en_attente' THEN 1 ELSE 0 END) AS att
+       FROM finance_inscriptions WHERE etablissement_id = $1::text AND annee_academique = $2 GROUP BY type`, [etab, annee]);
+    for (const r of k.rows) {
+      if (r.type === 'nouvelle') nouveaux = Number(r.n);
+      verse += nombre(r.verse); attendu += nombre(r.frais); attenteLignes += Number(r.att || 0);
+    }
+    recentes = (await pool.query(
+      `SELECT i.id, i.type, i.filiere_nom, i.niveau, i.montant_verse, i.statut, i.created_at, e.nom, e.prenoms, e.matricule
+       FROM finance_inscriptions i JOIN etudiants e ON e.id::text = i.etudiant_id
+       WHERE i.etablissement_id = $1::text AND i.annee_academique = $2 ORDER BY i.created_at DESC LIMIT 6`, [etab, annee])).rows;
+  } catch (e) { console.error('[finances.inscriptionsResume] finance_inscriptions', e.message); }
+
+  let reins = 0; let attenteReins = 0;
+  try {
+    const a = await pool.query("SELECT libelle FROM annees_academiques WHERE statut = 'en_cours' AND etablissement_id = $1 LIMIT 1", [etab]);
+    const lib = a.rows[0] && a.rows[0].libelle;
+    if (lib) {
+      const c = await pool.query(
+        `SELECT r.statut, COUNT(*) AS n FROM reinscriptions r JOIN etudiants e ON e.id = r.etudiant_id
+         WHERE r.annee_academique = $1 AND e.etablissement_id = $2 GROUP BY r.statut`, [lib, etab]);
+      for (const r of c.rows) {
+        if (r.statut === 'validee') reins = Number(r.n);
+        if (r.statut === 'demandee' || r.statut === 'a_faire') attenteReins += Number(r.n);
+      }
+    }
+  } catch (e) { console.error('[finances.inscriptionsResume] reinscriptions', e.message); }
+
+  let tarification = [];
+  try {
+    const grilles = await chargerGrilles(etab, annee);
+    const fil = await pool.query('SELECT id, nom, domaine FROM filieres WHERE etablissement_id = $1', [etab]);
+    tarification = grilles.filter((g) => g.type === 'scolarite' && g.actif !== false).slice(0, 6).map((g) => {
+      const f = fil.rows.find((x) => String(x.id) === String(g.filiere_id));
+      const faux = { id: null, filiere_id: g.filiere_id || null, domaine: g.domaine || (f && f.domaine) || null, niveau: g.niveau || null };
+      const insc = grilles.filter((x) => x.type === 'inscription' && x.actif !== false && grilleApplicable(x, faux))
+        .reduce((t, x) => t + nombre(x.montant_total), 0);
+      return { filiere: (f && f.nom) || g.domaine || 'Toutes', niveau: g.niveau || 'Tous', inscription: insc,
+        scolarite: nombre(g.montant_total), tranches: (g.tranches || []).length };
+    });
+  } catch (e) { console.error('[finances.inscriptionsResume] tarification', e.message); }
+
+  res.json({ success: true, annee,
+    kpis: { nouveaux, reinscriptions: reins, encaisse: verse, taux: attendu > 0 ? Math.min(100, Math.round((verse / attendu) * 100)) : null,
+      attente: attenteReins + attenteLignes },
+    recentes, tarification, repartition: { nouveaux, reinscriptions: reins } });
+});
+
+const getInscriptions = wrap('getInscriptions', async (req, res) => {
+  const annee = await anneeCourante(req);
+  const p = [req.etablissementId, annee];
+  let w = 'i.etablissement_id = $1::text AND i.annee_academique = $2';
+  if (['nouvelle', 'reinscription'].includes(req.query.type)) { p.push(req.query.type); w += ` AND i.type = $${p.length}`; }
+  if (req.query.q) { p.push(`%${String(req.query.q).toLowerCase()}%`); w += ` AND LOWER(e.nom || ' ' || COALESCE(e.prenoms,'') || ' ' || e.matricule) LIKE $${p.length}`; }
+  let liste = [];
+  try {
+    liste = (await pool.query(
+      `SELECT i.id, i.type, i.filiere_nom, i.niveau, i.montant_verse, i.mode, i.statut, i.derogation, i.created_at,
+              e.id AS etudiant_id, e.nom, e.prenoms, e.matricule
+       FROM finance_inscriptions i JOIN etudiants e ON e.id::text = i.etudiant_id WHERE ${w} ORDER BY i.created_at DESC LIMIT 300`, p)).rows;
+  } catch (e) { console.error('[finances.getInscriptions]', e.message); }
+  res.json({ success: true, annee, liste });
+});
+
+// Réinscriptions (circuit existant : reinscriptions.controller) vues par la Finance.
+const getReinscriptionsFinance = wrap('getReinscriptionsFinance', async (req, res) => {
+  const etab = req.etablissementId;
+  const a = await pool.query("SELECT libelle FROM annees_academiques WHERE statut = 'en_cours' AND etablissement_id = $1 LIMIT 1", [etab]);
+  const lib = a.rows[0] && a.rows[0].libelle;
+  if (!lib) return res.json({ success: true, annee: null, compteurs: {}, liste: [] });
+  const c = await pool.query(
+    `SELECT r.statut, COUNT(*) AS n FROM reinscriptions r JOIN etudiants e ON e.id = r.etudiant_id
+     WHERE r.annee_academique = $1 AND e.etablissement_id = $2 GROUP BY r.statut`, [lib, etab]);
+  const compteurs = { a_faire: 0, demandee: 0, validee: 0, refusee: 0 };
+  c.rows.forEach((x) => { compteurs[x.statut] = Number(x.n); });
+  const st = String(req.query.statut || 'attente');
+  const p = [lib, etab];
+  let w = 'r.annee_academique = $1 AND e.etablissement_id = $2';
+  if (st === 'attente') w += " AND r.statut IN ('demandee','a_faire')";
+  else if (['a_faire', 'demandee', 'validee', 'refusee'].includes(st)) { p.push(st); w += ` AND r.statut = $${p.length}`; }
+  const r = await pool.query(
+    `SELECT r.id, r.statut, r.niveau_precedent, r.niveau_cible, r.decision_precedente, r.montant, r.reference_recu,
+            r.demandee_at, r.validee_at, e.id AS etudiant_id, e.matricule, e.nom, e.prenoms, f.nom AS filiere_nom,
+            (SELECT fr.montant FROM frais_reinscription fr WHERE fr.etablissement_id = e.etablissement_id AND fr.niveau = r.niveau_cible) AS montant_prevu
+     FROM reinscriptions r JOIN etudiants e ON e.id = r.etudiant_id LEFT JOIN filieres f ON f.id = r.filiere_id
+     WHERE ${w} ORDER BY r.demandee_at NULLS LAST, e.nom, e.prenoms LIMIT 300`, p);
+  res.json({ success: true, annee: lib, compteurs,
+    liste: r.rows.map((x) => ({ ...x, montant: x.montant === null ? null : Number(x.montant),
+      montant_prevu: x.montant_prevu === null ? null : Number(x.montant_prevu) })) });
+});
+
+const validerReinscriptionFinance = wrap('validerReinscriptionFinance', async (req, res) => {
+  const p = req.body || {};
+  const caps = req.capacites || [];
+  const montant = nombre(p.montant);
+  const mode = p.mode || 'especes';
+  if (!(montant >= 0)) return res.status(400).json({ success: false, message: 'Montant invalide.' });
+  if (!MODES_MANUELS.includes(mode)) return res.status(400).json({ success: false, message: 'Mode de paiement invalide.' });
+  if (montant > 0 && ['virement', 'cheque'].includes(mode) && !String(p.reference || '').trim()) {
+    return res.status(400).json({ success: false, message: mode === 'cheque' ? 'Le numéro du chèque est obligatoire.' : 'La référence du virement est obligatoire.' });
+  }
+  const s = await pool.query(
+    `SELECT r.*, e.user_id, e.nom, e.prenoms, e.filiere_nom AS filiere_nom_e
+     FROM reinscriptions r JOIN etudiants e ON e.id = r.etudiant_id WHERE r.id = $1 AND e.etablissement_id = $2`,
+    [req.params.id, req.etablissementId]);
+  const r = s.rows[0];
+  if (!r) return res.status(404).json({ success: false, message: 'Réinscription introuvable.' });
+  if (r.statut === 'validee') return res.status(409).json({ success: false, message: 'Réinscription déjà validée.' });
+  const fr = await pool.query('SELECT montant FROM frais_reinscription WHERE etablissement_id = $1 AND niveau = $2', [req.etablissementId, r.niveau_cible]);
+  const prevu = fr.rows[0] ? nombre(fr.rows[0].montant) : 0;
+  const derogation = p.derogation === true;
+  if (montant < prevu) {
+    if (!derogation) return res.status(409).json({ success: false, code: 'FRAIS_MINIMUM', frais: prevu,
+      message: `Les frais de réinscription (${prevu} FCFA) doivent être payés.` });
+    if (!caps.includes('remises')) return res.status(403).json({ success: false, message: 'Seul le Responsable Finance peut accorder une dérogation.' });
+    if (!String(p.motif_derogation || '').trim()) return res.status(400).json({ success: false, message: 'Le motif de la dérogation est obligatoire.' });
+  }
+  const annee = /^\d{4}\D+\d{4}$/.test(String(p.annee || '')) ? String(p.annee) : await anneeCourante(req);
+
+  let versement = null;
+  let reference = 'DEROGATION';
+  if (montant > 0) {
+    const note = [`Frais de réinscription (${r.niveau_precedent || '?'} → ${r.niveau_cible})`,
+      derogation && montant < prevu ? `Dérogation : ${String(p.motif_derogation).trim()}` : null, p.note ? String(p.note).trim() : null]
+      .filter(Boolean).join(' — ');
+    const ins = await pool.query(
+      `INSERT INTO finance_versements (etablissement_id, etudiant_id, annee_academique, montant, mode, reference, note, statut, enregistre_par, confirmed_at, canal)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'reussi',$8,NOW(),'caisse') RETURNING *`,
+      [req.etablissementId, r.etudiant_id, annee, montant, mode, p.reference || null, note, qui(req)]);
+    versement = ins.rows[0];
+    try { reference = await creerRecu({ query: (sql, prm) => pool.query(sql, prm) }, versement.id, annee); }
+    catch (e) { await pool.query('DELETE FROM finance_versements WHERE id = $1', [versement.id]).catch(() => {}); throw e; }
+  }
+  // La validation du circuit existant change le niveau de l'étudiant.
+  const v = await appeler(require('./reinscriptions.controller').valider, req,
+    { params: { id: req.params.id }, body: { reference_recu: reference, montant } });
+  if (v.status >= 400 || !v.body || v.body.success === false) {
+    if (versement) await pool.query('DELETE FROM finance_versements WHERE id = $1', [versement.id]).catch(() => {});
+    return res.status(v.status >= 400 ? v.status : 500).json(v.body || { success: false, message: 'Validation impossible.' });
+  }
+  if (montant > 0) notifierPaiement({ id: r.etudiant_id, user_id: r.user_id }, montant).catch(() => {});
+  await noterInscription(req, { etudiant_id: r.etudiant_id, annee, type: 'reinscription', filiere_nom: r.filiere_nom_e, niveau: r.niveau_cible,
+    frais_inscription: prevu, frais_scolarite: 0, montant_verse: montant, mode, versement_id: versement ? versement.id : null,
+    derogation: derogation && montant < prevu, motif: p.motif_derogation, observation: p.note, statut: 'payee' });
+  res.status(201).json({ success: true, message: v.body.message || 'Réinscription validée.', numero_recu: versement ? reference : null, montant_paye: montant });
+});
+
+const refuserReinscriptionFinance = wrap('refuserReinscriptionFinance', async (req, res) => {
+  const v = await appeler(require('./reinscriptions.controller').refuser, req,
+    { params: { id: req.params.id }, body: { motif: (req.body || {}).motif } });
+  res.status(v.status).json(v.body);
+});
+
 module.exports = {
+  getInscriptionsResume, getInscriptions, getReinscriptionsFinance, validerReinscriptionFinance, refuserReinscriptionFinance,
+  getOptionsInscription, getFraisInscription, inscrireAvecPaiement,
   getDroits, getCaisseJour, cloturerCaisse, getClotures, getVersements,
   getGrilles, creerGrille, modifierGrille, supprimerGrille, dupliquerAnnee,
   getEtudiants, getEtudiantDetail, encaisser, annulerVersement, getRecu,

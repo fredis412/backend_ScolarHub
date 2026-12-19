@@ -21,6 +21,16 @@ router.post('/payer', authMiddleware, c.payer);
 router.post('/payer/:id/confirmer', authMiddleware, c.confirmerPaiement);
 router.get('/versements/:id/recu', authMiddleware, c.getRecu);
 
+// Inscription d'un étudiant (Finance) : compte + premier paiement
+router.get('/inscription/options', ...exiger('inscrire'), c.getOptionsInscription);
+router.get('/inscription/frais', ...exiger('inscrire'), c.getFraisInscription);
+router.post('/inscription', ...exiger('inscrire'), c.inscrireAvecPaiement);
+router.get('/inscriptions/resume', ...exiger('inscrire'), c.getInscriptionsResume);
+router.get('/inscriptions', ...exiger('inscrire'), c.getInscriptions);
+router.get('/reinscriptions', ...exiger('inscrire'), c.getReinscriptionsFinance);
+router.post('/reinscriptions/:id/valider', ...exiger('inscrire'), c.validerReinscriptionFinance);
+router.post('/reinscriptions/:id/refuser', ...exiger('inscrire'), c.refuserReinscriptionFinance);
+
 // Grille tarifaire
 router.get('/grilles', ...exiger('grille', 'grille_lecture'), c.getGrilles);
 router.post('/grilles', ...exiger('grille'), c.creerGrille);

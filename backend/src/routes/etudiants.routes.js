@@ -2,10 +2,12 @@ const express = require('express');
 const router = express.Router();
 const etudiantsController = require('../controllers/etudiants.controller');
 const { authMiddleware, requireRole } = require('../middleware/auth.middleware');
+const { exiger } = require('../middleware/finance.access');
 const { upload, uploadToCloudinary } = require('../middleware/upload.middleware');
 
 router.get('/', authMiddleware, etudiantsController.listEtudiants);
-router.post('/', authMiddleware, requireRole('admin'), etudiantsController.inscrireEtudiant);
+// Création d'un étudiant : réservée à la Finance (l'étudiant paie pour être inscrit).
+router.post('/', ...exiger('inscrire'), etudiantsController.inscrireEtudiant);
 // Route publique — activation du compte lors de la première connexion
 router.post('/finaliser', etudiantsController.finaliserPremiereConnexion);
 

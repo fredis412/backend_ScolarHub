@@ -73,7 +73,7 @@ async function chargerGrilles(etab, annee) {
   const t = await pool.query(
     `SELECT * FROM finance_tranches WHERE grille_id = ANY($1::int[]) ORDER BY grille_id, numero`,
     [g.rows.map((x) => x.id)]);
-  return g.rows.map((x) => ({ ...x, montant_total: nombre(x.montant_total),
+  return g.rows.map((x) => ({ ...x, montant_total: nombre(x.montant_total), frais_inscription: nombre(x.frais_inscription),
     tranches: t.rows.filter((y) => y.grille_id === x.id).map((y) => ({ ...y, montant: nombre(y.montant), echeance: dateISO(y.echeance) })) }));
 }
 
@@ -152,6 +152,9 @@ function validerGrille(b) {
   if (!/^\d{4}\D+\d{4}$/.test(String(b.annee_academique || ''))) return "Année académique invalide (ex. 2026-2027).";
   if (!['inscription', 'scolarite', 'autre'].includes(b.type)) return 'Type invalide.';
   if (!(montant >= 0)) return 'Montant invalide.';
+  const insc = nombre(b.frais_inscription);
+  if (!(insc >= 0)) return "Frais d'inscription invalides.";
+  if (insc > montant) return "Les frais d'inscription ne peuvent pas dépasser la scolarité totale (elle les comprend).";
   const tr = Array.isArray(b.tranches) ? b.tranches : [];
   if (tr.length) {
     const somme = tr.reduce((s, t) => s + nombre(t.montant), 0);
@@ -163,17 +166,18 @@ function validerGrille(b) {
 
 async function ecrireGrille(client, req, id, b) {
   const params = [req.etablissementId, String(b.annee_academique), b.type, String(b.libelle).trim(),
-    b.domaine || null, b.filiere_id || null, b.niveau || null, nombre(b.montant_total), b.actif !== false];
+    b.domaine || null, b.filiere_id || null, b.niveau || null, nombre(b.montant_total), b.actif !== false,
+    b.type === 'scolarite' ? nombre(b.frais_inscription) : 0];
   let gid = id;
   if (id) {
     await client.query(
       `UPDATE finance_grilles SET annee_academique=$2, type=$3, libelle=$4, domaine=$5, filiere_id=$6,
-              niveau=$7, montant_total=$8, actif=$9 WHERE id=$10 AND etablissement_id=$1`, [...params, id]);
+              niveau=$7, montant_total=$8, actif=$9, frais_inscription=$10 WHERE id=$11 AND etablissement_id=$1`, [...params, id]);
     await client.query('DELETE FROM finance_tranches WHERE grille_id = $1', [id]);
   } else {
     const r = await client.query(
-      `INSERT INTO finance_grilles (etablissement_id, annee_academique, type, libelle, domaine, filiere_id, niveau, montant_total, actif)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`, params);
+      `INSERT INTO finance_grilles (etablissement_id, annee_academique, type, libelle, domaine, filiere_id, niveau, montant_total, actif, frais_inscription)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`, params);
     gid = r.rows[0].id;
   }
   let n = 1;
@@ -208,6 +212,25 @@ const modifierGrille = enregistrerGrille(true);
 
 const supprimerGrille = wrap('supprimerGrille', async (req, res) => {
   await pool.query('DELETE FROM finance_grilles WHERE id = $1 AND etablissement_id = $2', [req.params.id, req.etablissementId]);
+  res.json({ success: true });
+});
+
+// Frais de réinscription par niveau (même table que le circuit de réinscription).
+const getFraisReinscription = wrap('getFraisReinscription', async (req, res) => {
+  const f = await pool.query('SELECT niveau, montant FROM frais_reinscription WHERE etablissement_id = $1 ORDER BY niveau', [req.etablissementId]);
+  res.json({ success: true, frais: f.rows.map((x) => ({ niveau: x.niveau, montant: nombre(x.montant) })) });
+});
+const enregistrerFraisReinscription = wrap('enregistrerFraisReinscription', async (req, res) => {
+  const liste = Array.isArray(req.body?.frais) ? req.body.frais : [];
+  for (const f of liste) {
+    const niveau = String(f.niveau || '').trim();
+    const montant = nombre(f.montant);
+    if (!niveau || !(montant >= 0)) return res.status(400).json({ success: false, message: `Montant invalide pour « ${niveau || '?'} ».` });
+    await pool.query(
+      `INSERT INTO frais_reinscription (etablissement_id, niveau, montant) VALUES ($1,$2,$3)
+       ON CONFLICT (etablissement_id, niveau) DO UPDATE SET montant = EXCLUDED.montant, updated_at = NOW()`,
+      [req.etablissementId, niveau, montant]);
+  }
   res.json({ success: true });
 });
 
@@ -755,8 +778,13 @@ const getVersements = wrap('getVersements', async (req, res) => {
 async function fraisParType(etab, annee, { filiere_id, domaine, niveau }, type) {
   const grilles = await chargerGrilles(etab, annee);
   const faux = { id: null, filiere_id: filiere_id || null, domaine: domaine || null, niveau: niveau || null };
-  return grilles.filter((g) => g.type === type && g.actif !== false && grilleApplicable(g, faux))
-    .reduce((t, g) => t + nombre(g.montant_total), 0);
+  const ok = grilles.filter((g) => g.actif !== false && grilleApplicable(g, faux));
+  if (type === 'inscription') {
+    // Nouveau modèle : les frais d'inscription sont dans la ligne de scolarité (et inclus dans son total).
+    const inclus = ok.filter((g) => g.type === 'scolarite').reduce((t, g) => t + nombre(g.frais_inscription), 0);
+    if (inclus > 0) return inclus;
+  }
+  return ok.filter((g) => g.type === type).reduce((t, g) => t + nombre(g.montant_total), 0);
 }
 const fraisInscription = (etab, annee, crit) => fraisParType(etab, annee, crit, 'inscription');
 
@@ -1056,7 +1084,7 @@ module.exports = {
   getInscriptionsResume, getInscriptions, getReinscriptionsFinance, validerReinscriptionFinance, refuserReinscriptionFinance,
   getOptionsInscription, getFraisInscription, inscrireAvecPaiement,
   getDroits, getCaisseJour, cloturerCaisse, getClotures, getVersements,
-  getGrilles, creerGrille, modifierGrille, supprimerGrille, dupliquerAnnee,
+  getGrilles, creerGrille, modifierGrille, supprimerGrille, dupliquerAnnee, getFraisReinscription, enregistrerFraisReinscription,
   getEtudiants, getEtudiantDetail, encaisser, annulerVersement, getRecu,
   ajouterRemise, supprimerRemise, definirBlocage, relancer,
   getMaSituation, getSituationEnfant, payer, confirmerPaiement, webhook,

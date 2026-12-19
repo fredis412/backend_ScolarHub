@@ -33,6 +33,8 @@ router.post('/reinscriptions/:id/refuser', ...exiger('inscrire'), c.refuserReins
 
 // Grille tarifaire
 router.get('/grilles', ...exiger('grille', 'grille_lecture'), c.getGrilles);
+router.get('/frais-reinscription', ...exiger('grille', 'grille_lecture'), c.getFraisReinscription);
+router.put('/frais-reinscription', ...exiger('grille'), c.enregistrerFraisReinscription);
 router.post('/grilles', ...exiger('grille'), c.creerGrille);
 router.post('/grilles/dupliquer', ...exiger('grille'), c.dupliquerAnnee);
 router.put('/grilles/:id', ...exiger('grille'), c.modifierGrille);

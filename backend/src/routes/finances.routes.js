@@ -58,6 +58,7 @@ router.post('/remises', ...exiger('remises'), c.ajouterRemise);
 router.delete('/remises/:id', ...exiger('remises'), c.supprimerRemise);
 router.post('/blocage', ...exiger('blocage'), c.definirBlocage);
 router.post('/relances', ...exiger('relances'), c.relancer);
+router.get('/relances/resume', ...exiger('relances'), c.getRelancesResume);
 
 // Dépenses et rapports
 router.get('/depenses', ...exiger('depenses'), c.getDepenses);

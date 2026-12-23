@@ -217,6 +217,18 @@ const supprimerGrille = wrap('supprimerGrille', async (req, res) => {
   res.json({ success: true });
 });
 
+// Résumé des relances (cartes + « Dernières relances » de la page Impayés & relances).
+const getRelancesResume = wrap('getRelancesResume', async (req, res) => {
+  const etab = req.etablissementId;
+  const [sem, wa, rec] = await Promise.all([
+    pool.query(`SELECT COUNT(*)::int AS n FROM finance_relances WHERE etablissement_id = $1 AND created_at > NOW() - INTERVAL '7 days'`, [etab]),
+    pool.query(`SELECT COUNT(*)::int AS n FROM finance_relances WHERE etablissement_id = $1 AND created_at > NOW() - INTERVAL '7 days' AND 'whatsapp' = ANY(canaux)`, [etab]),
+    pool.query(`SELECT r.id, r.canaux, r.created_at, e.nom, e.prenoms, e.matricule
+                FROM finance_relances r LEFT JOIN etudiants e ON e.id::text = r.etudiant_id::text
+                WHERE r.etablissement_id = $1 ORDER BY r.created_at DESC LIMIT 30`, [etab])]);
+  res.json({ success: true, semaine: sem.rows[0].n, whatsapp: wa.rows[0].n, recentes: rec.rows });
+});
+
 // Frais de réinscription par niveau (même table que le circuit de réinscription).
 const getFraisReinscription = wrap('getFraisReinscription', async (req, res) => {
   const f = await pool.query('SELECT niveau, montant FROM frais_reinscription WHERE etablissement_id = $1 ORDER BY niveau', [req.etablissementId]);
@@ -273,7 +285,16 @@ const getEtudiants = wrap('getEtudiants', async (req, res) => {
     .filter((e) => !recherche || `${e.nom} ${e.prenoms} ${e.matricule}`.toLowerCase().includes(recherche))
     .map((e) => {
       const s = situationPour(e, grilles, tot);
-      return { id: e.id, matricule: e.matricule, nom: e.nom, prenoms: e.prenoms, filiere_nom: e.filiere_nom,
+      let depuis = null;
+      for (const l of (s.lignes || [])) {
+        for (const t of (l.tranches || [])) {
+          if (t.statut === 'en_retard' && t.echeance) {
+            const d = t.echeance instanceof Date ? t.echeance.toISOString().slice(0, 10) : String(t.echeance).slice(0, 10);
+            if (!depuis || d < depuis) depuis = d;
+          }
+        }
+      }
+      return { id: e.id, en_retard_depuis: depuis, matricule: e.matricule, nom: e.nom, prenoms: e.prenoms, filiere_nom: e.filiere_nom,
         niveau: e.niveau, tel_parent: e.tel_parent, photo_carte_url: e.photo_carte_url || null, total_du: s.net_a_payer, paye: s.paye, reste: s.reste,
         montant_en_retard: s.montant_en_retard, statut: s.statut, bloque: s.bloque, derniere_relance: s.derniere_relance };
     });
@@ -1086,7 +1107,7 @@ module.exports = {
   getInscriptionsResume, getInscriptions, getReinscriptionsFinance, validerReinscriptionFinance, refuserReinscriptionFinance,
   getOptionsInscription, getFraisInscription, inscrireAvecPaiement,
   getDroits, getCaisseJour, cloturerCaisse, getClotures, getVersements,
-  getGrilles, creerGrille, modifierGrille, supprimerGrille, dupliquerAnnee, getFraisReinscription, enregistrerFraisReinscription,
+  getGrilles, creerGrille, modifierGrille, supprimerGrille, dupliquerAnnee, getFraisReinscription, enregistrerFraisReinscription, getRelancesResume,
   getEtudiants, getEtudiantDetail, encaisser, annulerVersement, getRecu,
   ajouterRemise, supprimerRemise, definirBlocage, relancer,
   getMaSituation, getSituationEnfant, payer, confirmerPaiement, webhook,

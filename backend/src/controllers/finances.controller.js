@@ -285,16 +285,16 @@ const getEtudiants = wrap('getEtudiants', async (req, res) => {
     .filter((e) => !recherche || `${e.nom} ${e.prenoms} ${e.matricule}`.toLowerCase().includes(recherche))
     .map((e) => {
       const s = situationPour(e, grilles, tot);
-      let depuis = null;
+      let depuis = null; let trancheDue = null;
       for (const l of (s.lignes || [])) {
-        for (const t of (l.tranches || [])) {
+        (l.tranches || []).forEach((t, idx) => {
           if (t.statut === 'en_retard' && t.echeance) {
             const d = t.echeance instanceof Date ? t.echeance.toISOString().slice(0, 10) : String(t.echeance).slice(0, 10);
-            if (!depuis || d < depuis) depuis = d;
+            if (!depuis || d < depuis) { depuis = d; trancheDue = `${t.numero || idx + 1}/${(l.tranches || []).length}`; }
           }
-        }
+        });
       }
-      return { id: e.id, en_retard_depuis: depuis, matricule: e.matricule, nom: e.nom, prenoms: e.prenoms, filiere_nom: e.filiere_nom,
+      return { id: e.id, en_retard_depuis: depuis, tranche_due: trancheDue, matricule: e.matricule, nom: e.nom, prenoms: e.prenoms, filiere_nom: e.filiere_nom,
         niveau: e.niveau, tel_parent: e.tel_parent, photo_carte_url: e.photo_carte_url || null, total_du: s.net_a_payer, paye: s.paye, reste: s.reste,
         montant_en_retard: s.montant_en_retard, statut: s.statut, bloque: s.bloque, derniere_relance: s.derniere_relance };
     });
@@ -627,8 +627,16 @@ const getRapport = wrap('getRapport', async (req, res) => {
                 WHERE etablissement_id=$1 AND date_depense BETWEEN $2 AND $3 GROUP BY categorie ORDER BY s DESC`, [etab, du, au])]);
 
   let attendu = 0, encaisse = 0, nbImpayes = 0, nbRetard = 0, retard = 0;
+  const prev = {};
   for (const e of etus.rows) {
     const s = situationPour(e, grilles, tot);
+    for (const l of (s.lignes || [])) {
+      for (const t of (l.tranches || [])) {
+        if (!t.echeance) continue;
+        const k = (t.echeance instanceof Date ? t.echeance.toISOString() : String(t.echeance)).slice(0, 7);
+        prev[k] = (prev[k] || 0) + nombre(t.montant);
+      }
+    }
     attendu += s.net_a_payer; encaisse += s.paye;
     if (s.reste > 0) nbImpayes += 1;
     if (s.montant_en_retard > 0) { nbRetard += 1; retard += s.montant_en_retard; }
@@ -643,13 +651,13 @@ const getRapport = wrap('getRapport', async (req, res) => {
   }
   const rm = Object.fromEntries(recM.rows.map((r) => [r.mois, nombre(r.s)]));
   const dm = Object.fromEntries(depM.rows.map((r) => [r.mois, nombre(r.s)]));
-  const mensuel = mois.map((k) => ({ mois: k, recettes: rm[k] || 0, depenses: dm[k] || 0 }));
+  const mensuel = mois.map((k) => ({ mois: k, recettes: rm[k] || 0, depenses: dm[k] || 0, previsions: prev[k] || 0 }));
   const recettes = mensuel.reduce((s, m) => s + m.recettes, 0);
   const depenses = mensuel.reduce((s, m) => s + m.depenses, 0);
 
   res.json({ success: true, annee,
     kpis: { attendu, encaisse, reste: Math.max(0, attendu - encaisse), taux: attendu > 0 ? Math.round((encaisse / attendu) * 1000) / 10 : 0,
-      nb_impayes: nbImpayes, nb_en_retard: nbRetard, montant_en_retard: retard, nb_bloques: nbBloques },
+      nb_impayes: nbImpayes, nb_inscrits: etus.rows.length, nb_en_retard: nbRetard, montant_en_retard: retard, nb_bloques: nbBloques },
     recettes, depenses, solde: recettes - depenses, mensuel,
     par_mode: modes.rows.map((r) => ({ mode: r.mode, label: LABELS_MODE[r.mode] || r.mode, total: nombre(r.s), nombre: Number(r.n) })),
     depenses_par_categorie: cats.rows.map((r) => ({ categorie: r.categorie, total: nombre(r.s) })) });

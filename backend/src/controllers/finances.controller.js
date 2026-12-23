@@ -17,6 +17,7 @@ const LABELS_MODE = {
   especes: 'Espèces', virement: 'Virement bancaire', cheque: 'Chèque',
   orange_money: 'Orange Money', moov_money: 'Moov Money', wave: 'Wave', mtn_momo: 'MTN MoMo',
 };
+const MOBILES = ['orange_money', 'moov_money', 'wave', 'mtn_momo'];
 const MODES_MANUELS = ['especes', 'virement', 'cheque', 'orange_money', 'moov_money', 'wave', 'mtn_momo'];
 const CATEGORIES_DEPENSES = ['salaires', 'loyer', 'fournitures', 'maintenance', 'eau_electricite', 'transport', 'communication', 'autre'];
 
@@ -347,6 +348,18 @@ const encaisser = wrap('encaisser', async (req, res) => {
     return res.status(409).json({ success: false, code: 'EXCEDENT',
       message: `Ce montant dépasse le reste à payer (${avant.reste} FCFA). Confirme pour enregistrer un trop-perçu.` });
   }
+  // Mobile Money saisi au guichet : le paiement attend la vérification (SMS de l'opérateur) avant de compter.
+  const aVerifier = req.body.a_verifier === true && MOBILES.includes(mode);
+  if (aVerifier && !String(reference || '').trim()) {
+    return res.status(400).json({ success: false, message: 'La référence de la transaction est obligatoire pour un paiement Mobile Money.' });
+  }
+  if (aVerifier) {
+    const r = await pool.query(
+      `INSERT INTO finance_versements (etablissement_id, etudiant_id, annee_academique, montant, mode, reference, note, statut, enregistre_par, canal)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,'en_attente',$8,'caisse') RETURNING id`,
+      [req.etablissementId, etu.id, annee, m, mode, String(reference).trim(), note || null, qui(req)]);
+    return res.status(201).json({ success: true, en_attente: true, versement_id: r.rows[0].id });
+  }
   const client = await connecter();
   let ligne;
   try {
@@ -663,6 +676,53 @@ const getRapport = wrap('getRapport', async (req, res) => {
     depenses_par_categorie: cats.rows.map((r) => ({ categorie: r.categorie, total: nombre(r.s) })) });
 });
 
+
+
+// ═══ ENCAISSEMENTS : résumé du jour, paiements à vérifier, historique ═══════
+const getEncaissements = wrap('getEncaissements', async (req, res) => {
+  const etab = req.etablissementId;
+  const annee = await anneeCourante(req);
+  const [jour, attente, recents] = await Promise.all([
+    pool.query(`SELECT COALESCE(SUM(montant),0) AS total, COUNT(*) AS n, COUNT(numero_recu) AS recus
+                FROM finance_versements WHERE etablissement_id = $1 AND statut = 'reussi'
+                  AND COALESCE(confirmed_at, created_at)::date = CURRENT_DATE`, [etab]),
+    pool.query(`SELECT v.id, v.montant, v.mode, v.reference, v.created_at AS date, e.nom, e.prenoms, e.matricule
+                FROM finance_versements v JOIN etudiants e ON e.id = v.etudiant_id
+                WHERE v.etablissement_id = $1 AND v.statut = 'en_attente' AND v.canal = 'caisse'
+                ORDER BY v.created_at DESC LIMIT 100`, [etab]),
+    pool.query(`SELECT * FROM (
+                  SELECT v.id, v.montant, v.mode, v.reference, v.numero_recu, v.statut, COALESCE(v.confirmed_at, v.created_at) AS date,
+                         e.nom, e.prenoms, e.matricule,
+                         ROW_NUMBER() OVER (PARTITION BY v.etudiant_id ORDER BY COALESCE(v.confirmed_at, v.created_at), v.id) AS rang
+                  FROM finance_versements v JOIN etudiants e ON e.id = v.etudiant_id
+                  WHERE v.etablissement_id = $1 AND v.annee_academique = $2 AND v.statut IN ('reussi','en_attente')) t
+                ORDER BY date DESC LIMIT 40`, [etab, annee])]);
+  const j = jour.rows[0] || {};
+  res.json({ success: true, annee,
+    kpis: { total_jour: nombre(j.total), nb_jour: Number(j.n || 0), nb_attente: attente.rows.length, nb_recus_jour: Number(j.recus || 0) },
+    attente: attente.rows.map((r) => ({ ...r, montant: nombre(r.montant), mode_label: LABELS_MODE[r.mode] || r.mode })),
+    recents: recents.rows.map((r) => ({ id: r.id, montant: nombre(r.montant), mode: r.mode, mode_label: LABELS_MODE[r.mode] || r.mode,
+      reference: r.reference, numero_recu: r.numero_recu, statut: r.statut, date: r.date, nom: r.nom, prenoms: r.prenoms,
+      type: Number(r.rang) === 1 ? 'Inscription' : 'Scolarité' })) });
+});
+
+const verifierVersement = wrap('verifierVersement', async (req, res) => {
+  const decision = req.body?.decision;
+  const v = (await pool.query(`SELECT * FROM finance_versements WHERE id = $1 AND etablissement_id = $2`, [req.params.id, req.etablissementId])).rows[0];
+  if (!v || v.statut !== 'en_attente' || v.canal !== 'caisse') {
+    return res.status(404).json({ success: false, message: 'Paiement introuvable ou déjà traité.' });
+  }
+  if (decision === 'rejeter') {
+    const motif = String(req.body?.motif || '').trim() || 'Rejeté à la vérification';
+    await pool.query(`UPDATE finance_versements SET statut='annule', motif_annulation=$2 WHERE id=$1 AND statut='en_attente'`, [v.id, motif]);
+    return res.json({ success: true, message: 'Paiement rejeté.' });
+  }
+  if (decision !== 'valider') return res.status(400).json({ success: false, message: 'Décision invalide.' });
+  const ok = await validerVersement(v.id, v.reference);
+  const etu = await trouverEtudiant(req.etablissementId, v.etudiant_id);
+  if (etu) notifierPaiement(etu, nombre(v.montant)).catch(() => {});
+  res.json({ success: true, message: 'Paiement validé.', versement_id: v.id, numero_recu: ok?.numero_recu });
+});
 
 // ═══ CAISSE & JOURNAL : recettes (étudiants + autres) et dépenses ═══════════
 const CATEGORIES_RECETTES = ['location', 'vente', 'don', 'subvention', 'autre'];
@@ -1208,6 +1268,6 @@ module.exports = {
   getEtudiants, getEtudiantDetail, encaisser, annulerVersement, getRecu,
   ajouterRemise, supprimerRemise, definirBlocage, relancer,
   getMaSituation, getSituationEnfant, payer, confirmerPaiement, webhook,
-  getDepenses, creerDepense, supprimerDepense, getRapport, getJournalCaisse, creerOperationCaisse,
+  getDepenses, creerDepense, supprimerDepense, getRapport, getJournalCaisse, creerOperationCaisse, getEncaissements, verifierVersement,
   accesNotesBloque, accesNotesBloqueParUser, etudiantsBloques, MESSAGE_BLOCAGE,
 };

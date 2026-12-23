@@ -79,7 +79,7 @@ async function chargerGrilles(etab, annee) {
 
 const SQL_ETUDIANTS = `
   SELECT e.id, e.user_id, e.matricule, e.nom, e.prenoms, e.filiere_id, e.filiere_nom,
-         e.niveau, e.tel_parent, f.domaine
+         e.niveau, e.tel_parent, e.photo_carte_url, f.domaine
   FROM etudiants e LEFT JOIN filieres f ON f.id = e.filiere_id`;
 
 async function totauxParEtudiant(etab, annee) {
@@ -101,7 +101,9 @@ function situationPour(etu, grilles, tot) {
   const k = String(etu.id);
   const app = grilles.filter((g) => grilleApplicable(g, etu));
   const s = calculerSituation({ grilles: app, remises: tot.remises[k] || 0, paye: tot.paye[k] || 0 });
-  return { ...s, bloque: Object.prototype.hasOwnProperty.call(tot.blocages, k),
+  const fraisInsc = app.filter((g) => g.actif !== false).reduce((t, g) => t + (g.type === 'scolarite' ? nombre(g.frais_inscription) : 0), 0)
+    || app.filter((g) => g.type === 'inscription' && g.actif !== false).reduce((t, g) => t + nombre(g.montant_total), 0);
+  return { ...s, frais_inscription: fraisInsc, bloque: Object.prototype.hasOwnProperty.call(tot.blocages, k),
     motif_blocage: tot.blocages[k] || null, derniere_relance: tot.relances[k] || null };
 }
 
@@ -272,7 +274,7 @@ const getEtudiants = wrap('getEtudiants', async (req, res) => {
     .map((e) => {
       const s = situationPour(e, grilles, tot);
       return { id: e.id, matricule: e.matricule, nom: e.nom, prenoms: e.prenoms, filiere_nom: e.filiere_nom,
-        niveau: e.niveau, tel_parent: e.tel_parent, total_du: s.net_a_payer, paye: s.paye, reste: s.reste,
+        niveau: e.niveau, tel_parent: e.tel_parent, photo_carte_url: e.photo_carte_url || null, total_du: s.net_a_payer, paye: s.paye, reste: s.reste,
         montant_en_retard: s.montant_en_retard, statut: s.statut, bloque: s.bloque, derniere_relance: s.derniere_relance };
     });
   if (statut === 'impayes') lignes = lignes.filter((l) => l.reste > 0);
@@ -287,7 +289,7 @@ async function detailEtudiant(etab, etu, annee) {
     pool.query(`SELECT * FROM finance_remises WHERE etudiant_id = $1 AND annee_academique = $2 ORDER BY created_at DESC`, [etu.id, annee]),
     pool.query(`SELECT * FROM finance_relances WHERE etudiant_id = $1 ORDER BY created_at DESC LIMIT 10`, [etu.id])]);
   return {
-    etudiant: { id: etu.id, matricule: etu.matricule, nom: etu.nom, prenoms: etu.prenoms, filiere_nom: etu.filiere_nom, niveau: etu.niveau, tel_parent: etu.tel_parent },
+    etudiant: { id: etu.id, matricule: etu.matricule, nom: etu.nom, prenoms: etu.prenoms, filiere_nom: etu.filiere_nom, niveau: etu.niveau, tel_parent: etu.tel_parent, photo_carte_url: etu.photo_carte_url || null },
     situation,
     versements: ver.rows.map((v) => ({ ...v, montant: nombre(v.montant), mode_label: LABELS_MODE[v.mode] || v.mode })),
     remises: rem.rows.map((r) => ({ ...r, montant: nombre(r.montant) })),

@@ -228,7 +228,7 @@ const listEtudiants = async (req, res) => {
         e.urgence_nom AS urgence_nom,
         e.urgence_tel AS urgence_tel,
         e.urgence_lien AS urgence_lien,
-        u.photo_url AS photo_url,
+        COALESCE(e.photo_carte_url, u.photo_url) AS photo_url,
         COALESCE(e.adresse, u.adresse) AS adresse,
         COALESCE(e.nom_parent, u.nom_parent) AS nom_parent,
         COALESCE(e.tel_parent, u.tel_parent) AS tel_parent,
@@ -1139,7 +1139,7 @@ const uploaderPhotoEtudiant = async (req, res) => {
     if (!req.uploadedFileUrl) return res.status(400).json({ success: false, message: 'Aucun fichier uploadé.' });
     const etu = await etudiantDeMonEtab(req.params.id, req.etablissementId);
     if (!etu) return res.status(404).json({ success: false, message: 'Étudiant introuvable.' });
-    await pool.query('UPDATE users SET photo_url = $1 WHERE id = $2', [req.uploadedFileUrl, etu.user_id]);
+    await pool.query('UPDATE etudiants SET photo_carte_url = $1 WHERE id = $2', [req.uploadedFileUrl, etu.id]);
     return res.status(200).json({ success: true, url: req.uploadedFileUrl });
   } catch (err) {
     console.error('[uploaderPhotoEtudiant]', err);

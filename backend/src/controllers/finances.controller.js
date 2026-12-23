@@ -663,6 +663,95 @@ const getRapport = wrap('getRapport', async (req, res) => {
     depenses_par_categorie: cats.rows.map((r) => ({ categorie: r.categorie, total: nombre(r.s) })) });
 });
 
+
+// ═══ CAISSE & JOURNAL : recettes (étudiants + autres) et dépenses ═══════════
+const CATEGORIES_RECETTES = ['location', 'vente', 'don', 'subvention', 'autre'];
+const LIB_CAT_DEPENSE = { salaires: 'Salaires', loyer: 'Loyer', fournitures: 'Fournitures', maintenance: 'Maintenance',
+  eau_electricite: 'Eau et électricité', transport: 'Transport', communication: 'Communication', autre: 'Autre' };
+const LIB_CAT_RECETTE = { location: 'Location', vente: 'Vente', don: 'Don', subvention: 'Subvention', autre: 'Autre recette' };
+
+const getJournalCaisse = wrap('getJournalCaisse', async (req, res) => {
+  const etab = req.etablissementId;
+  const annee = await anneeCourante(req);
+  const { du, au } = fenetreAnnee(annee);
+  const [etus, grilles, tot, ver, rec, dep] = await Promise.all([
+    pool.query(`${SQL_ETUDIANTS} WHERE e.etablissement_id = $1`, [etab]),
+    chargerGrilles(etab, annee), totauxParEtudiant(etab, annee),
+    pool.query(`SELECT v.id, v.montant, v.mode, v.reference, v.numero_recu, COALESCE(v.confirmed_at, v.created_at) AS date,
+                       e.nom, e.prenoms
+                FROM finance_versements v JOIN etudiants e ON e.id = v.etudiant_id
+                WHERE v.etablissement_id = $1 AND v.statut = 'reussi' AND v.annee_academique = $2`, [etab, annee]),
+    pool.query(`SELECT * FROM finance_autres_recettes WHERE etablissement_id = $1 AND date_operation BETWEEN $2 AND $3`, [etab, du, au])
+      .catch(() => ({ rows: [] })),
+    pool.query(`SELECT * FROM finance_depenses WHERE etablissement_id = $1 AND date_depense BETWEEN $2 AND $3`, [etab, du, au])]);
+
+  const ops = [];
+  for (const v of ver.rows) {
+    ops.push({ source: 'versement', id: v.id, type: 'recette', date: new Date(v.date).toISOString(), categorie: 'Paiement étudiant',
+      montant: nombre(v.montant), reference: v.numero_recu || v.reference || '', mode: v.mode,
+      description: `Paiement ${String(v.nom || '').toUpperCase()} ${v.prenoms || ''}`.trim() });
+  }
+  for (const r of rec.rows) {
+    ops.push({ source: 'recette', id: r.id, type: 'recette', date: `${dateISO(r.date_operation)}T12:00:00.000Z`, categorie: LIB_CAT_RECETTE[r.categorie] || r.categorie,
+      montant: nombre(r.montant), reference: r.reference || `REC-${String(r.id).padStart(5, '0')}`, mode: r.mode, description: r.description || '' });
+  }
+  for (const d of dep.rows) {
+    ops.push({ source: 'depense', id: d.id, type: 'depense', date: `${dateISO(d.date_depense)}T12:00:00.000Z`, categorie: LIB_CAT_DEPENSE[d.categorie] || d.categorie,
+      montant: nombre(d.montant), reference: d.reference || `DEP-${String(d.id).padStart(5, '0')}`, mode: null, description: d.libelle || '' });
+  }
+  ops.sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+
+  const mois = [];
+  const [y1] = du.split('-').map(Number);
+  for (let i = 0; i < 12; i += 1) {
+    const d = new Date(Date.UTC(y1, 8 + i, 1));
+    mois.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`);
+  }
+  const rM = {}; const dM = {};
+  for (const o of ops) {
+    const k = o.date.slice(0, 7);
+    if (o.type === 'recette') rM[k] = (rM[k] || 0) + o.montant; else dM[k] = (dM[k] || 0) + o.montant;
+  }
+  const mensuel = mois.map((k) => ({ mois: k, recettes: rM[k] || 0, depenses: dM[k] || 0 }));
+  const totalRec = ops.filter((o) => o.type === 'recette').reduce((t, o) => t + o.montant, 0);
+  const totalDep = ops.filter((o) => o.type === 'depense').reduce((t, o) => t + o.montant, 0);
+  const now = new Date();
+  const cleMois = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
+
+  let reste = 0;
+  for (const e of etus.rows) reste += situationPour(e, grilles, tot).reste;
+
+  res.json({ success: true, annee,
+    kpis: { solde: totalRec - totalDep, recettes_mois: rM[cleMois] || 0, depenses_mois: dM[cleMois] || 0,
+      solde_previsionnel: totalRec - totalDep + reste, reste_a_recouvrer: reste },
+    mensuel, operations: ops.slice(0, 500), categories_recettes: CATEGORIES_RECETTES, categories_depenses: CATEGORIES_DEPENSES });
+});
+
+const creerOperationCaisse = wrap('creerOperationCaisse', async (req, res) => {
+  const { type, categorie, montant, mode, reference, description, date } = req.body || {};
+  const caps = await capacitesDe(req.user);
+  const m = nombre(montant);
+  if (!(m > 0)) return res.status(400).json({ success: false, message: 'Le montant doit être supérieur à 0.' });
+  const jour = date && /^\d{4}-\d{2}-\d{2}$/.test(String(date)) ? String(date) : null;
+  if (type === 'depense') {
+    if (!caps.includes('depenses')) return res.status(403).json({ success: false, message: "Tu n'as pas le droit d'enregistrer une dépense." });
+    const lib = String(description || '').trim() || (LIB_CAT_DEPENSE[categorie] || 'Dépense');
+    const r = await pool.query(
+      `INSERT INTO finance_depenses (etablissement_id, libelle, categorie, montant, date_depense, created_by, reference)
+       VALUES ($1,$2,$3,$4,COALESCE($5::date, CURRENT_DATE),$6,$7) RETURNING id`,
+      [req.etablissementId, lib, CATEGORIES_DEPENSES.includes(categorie) ? categorie : 'autre', m, jour, qui(req), reference || null]);
+    return res.status(201).json({ success: true, id: r.rows[0].id });
+  }
+  if (type !== 'recette') return res.status(400).json({ success: false, message: "Type d'opération invalide." });
+  if (!caps.includes('caisse')) return res.status(403).json({ success: false, message: "Tu n'as pas le droit d'enregistrer une recette." });
+  const r = await pool.query(
+    `INSERT INTO finance_autres_recettes (etablissement_id, categorie, montant, mode, reference, description, date_operation, created_by)
+     VALUES ($1,$2,$3,$4,$5,$6,COALESCE($7::date, CURRENT_DATE),$8) RETURNING id`,
+    [req.etablissementId, CATEGORIES_RECETTES.includes(categorie) ? categorie : 'autre', m, mode || null, reference || null,
+      description || null, jour, qui(req)]);
+  res.status(201).json({ success: true, id: r.rows[0].id });
+});
+
 // ═══ BLOCAGE : à appeler depuis les contrôleurs de notes et de bulletins ═════
 // Renvoie { bloque, motif }. Si les tables finances n'existent pas encore, ne bloque jamais.
 async function accesNotesBloque(etudiantId) {
@@ -1119,6 +1208,6 @@ module.exports = {
   getEtudiants, getEtudiantDetail, encaisser, annulerVersement, getRecu,
   ajouterRemise, supprimerRemise, definirBlocage, relancer,
   getMaSituation, getSituationEnfant, payer, confirmerPaiement, webhook,
-  getDepenses, creerDepense, supprimerDepense, getRapport,
+  getDepenses, creerDepense, supprimerDepense, getRapport, getJournalCaisse, creerOperationCaisse,
   accesNotesBloque, accesNotesBloqueParUser, etudiantsBloques, MESSAGE_BLOCAGE,
 };

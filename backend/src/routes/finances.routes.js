@@ -50,6 +50,8 @@ router.post('/versements', ...exiger('encaisser'), c.encaisser);
 router.get('/versements', ...exiger('journal'), c.getVersements);
 router.get('/caisse/jour', ...exiger('caisse'), c.getCaisseJour);
 router.post('/caisse/cloture', ...exiger('caisse'), c.cloturerCaisse);
+router.get('/caisse/journal', ...exiger('journal', 'caisse', 'depenses'), c.getJournalCaisse);
+router.post('/caisse/operations', ...exiger('caisse', 'depenses'), c.creerOperationCaisse);
 router.get('/caisse/clotures', ...exiger('clotures'), c.getClotures);
 
 // Actions sensibles

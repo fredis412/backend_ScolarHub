@@ -19,7 +19,8 @@ const LABELS_MODE = {
 };
 const MOBILES = ['orange_money', 'moov_money', 'wave', 'mtn_momo'];
 const MODES_MANUELS = ['especes', 'virement', 'cheque', 'orange_money', 'moov_money', 'wave', 'mtn_momo'];
-const CATEGORIES_DEPENSES = ['salaires', 'loyer', 'fournitures', 'maintenance', 'eau_electricite', 'transport', 'communication', 'autre'];
+const CATEGORIES_DEPENSES = ['pedagogique', 'materiel', 'fournitures', 'entretien', 'charges', 'transport', 'autre',
+  'salaires', 'loyer', 'maintenance', 'eau_electricite', 'communication'];
 
 // La couche DB (Supabase execute_sql) n'accepte pas BEGIN/COMMIT/ROLLBACK :
 // on exécute les requêtes directement et on nettoie à la main en cas d'échec.
@@ -608,14 +609,20 @@ const getDepenses = wrap('getDepenses', async (req, res) => {
   res.json({ success: true, annee, categories: CATEGORIES_DEPENSES, total: data.reduce((s, d) => s + d.montant, 0), data });
 });
 const creerDepense = wrap('creerDepense', async (req, res) => {
-  const { libelle, categorie, montant, date_depense, beneficiaire, justificatif_url } = req.body || {};
+  const { libelle, categorie, montant, date_depense, beneficiaire, justificatif_url, mode, observation, reference } = req.body || {};
   if (!libelle || !(nombre(montant) > 0)) return res.status(400).json({ success: false, message: 'Libellé et montant requis.' });
   const r = await pool.query(
-    `INSERT INTO finance_depenses (etablissement_id, libelle, categorie, montant, date_depense, beneficiaire, justificatif_url, created_by)
-     VALUES ($1,$2,$3,$4,COALESCE($5, CURRENT_DATE),$6,$7,$8) RETURNING id`,
+    `INSERT INTO finance_depenses (etablissement_id, libelle, categorie, montant, date_depense, beneficiaire, justificatif_url, created_by, mode, observation, reference)
+     VALUES ($1,$2,$3,$4,COALESCE($5, CURRENT_DATE),$6,$7,$8,$9,$10,$11) RETURNING id`,
     [req.etablissementId, String(libelle).trim(), CATEGORIES_DEPENSES.includes(categorie) ? categorie : 'autre',
-      nombre(montant), date_depense || null, beneficiaire || null, justificatif_url || null, qui(req)]);
+      nombre(montant), date_depense || null, beneficiaire || null, justificatif_url || null, qui(req),
+      mode || null, observation || null, reference || null]);
   res.status(201).json({ success: true, id: r.rows[0].id });
+});
+// Envoi de la pièce justificative (PDF ou image) : le fichier est déjà sur Cloudinary quand on arrive ici.
+const televerserJustificatif = wrap('televerserJustificatif', async (req, res) => {
+  if (!req.uploadedFileUrl) return res.status(400).json({ success: false, message: 'Aucun fichier reçu.' });
+  res.json({ success: true, url: req.uploadedFileUrl });
 });
 const supprimerDepense = wrap('supprimerDepense', async (req, res) => {
   await pool.query('DELETE FROM finance_depenses WHERE id = $1 AND etablissement_id = $2', [req.params.id, req.etablissementId]);
@@ -726,8 +733,9 @@ const verifierVersement = wrap('verifierVersement', async (req, res) => {
 
 // ═══ CAISSE & JOURNAL : recettes (étudiants + autres) et dépenses ═══════════
 const CATEGORIES_RECETTES = ['location', 'vente', 'don', 'subvention', 'autre'];
-const LIB_CAT_DEPENSE = { salaires: 'Salaires', loyer: 'Loyer', fournitures: 'Fournitures', maintenance: 'Maintenance',
-  eau_electricite: 'Eau et électricité', transport: 'Transport', communication: 'Communication', autre: 'Autre' };
+const LIB_CAT_DEPENSE = { pedagogique: 'Frais pédagogiques', materiel: 'Matériel', fournitures: 'Fournitures', entretien: 'Entretien',
+  charges: 'Charges', transport: 'Transport', autre: 'Autre', salaires: 'Salaires', loyer: 'Loyer', maintenance: 'Maintenance',
+  eau_electricite: 'Eau et électricité', communication: 'Communication' };
 const LIB_CAT_RECETTE = { location: 'Location', vente: 'Vente', don: 'Don', subvention: 'Subvention', autre: 'Autre recette' };
 
 const getJournalCaisse = wrap('getJournalCaisse', async (req, res) => {
@@ -1268,6 +1276,6 @@ module.exports = {
   getEtudiants, getEtudiantDetail, encaisser, annulerVersement, getRecu,
   ajouterRemise, supprimerRemise, definirBlocage, relancer,
   getMaSituation, getSituationEnfant, payer, confirmerPaiement, webhook,
-  getDepenses, creerDepense, supprimerDepense, getRapport, getJournalCaisse, creerOperationCaisse, getEncaissements, verifierVersement,
+  getDepenses, creerDepense, supprimerDepense, getRapport, getJournalCaisse, creerOperationCaisse, getEncaissements, verifierVersement, televerserJustificatif,
   accesNotesBloque, accesNotesBloqueParUser, etudiantsBloques, MESSAGE_BLOCAGE,
 };

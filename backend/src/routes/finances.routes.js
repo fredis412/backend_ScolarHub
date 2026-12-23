@@ -10,6 +10,7 @@ const router = express.Router();
 const { authMiddleware } = require('../middleware/auth.middleware');
 const { exiger } = require('../middleware/finance.access');
 const c = require('../controllers/finances.controller');
+const { upload, uploadToCloudinary } = require('../middleware/upload.middleware');
 
 // Retour automatique du fournisseur de paiement (sans jeton : le fournisseur n'en a pas)
 router.post('/webhook', c.webhook);
@@ -67,6 +68,7 @@ router.get('/relances/resume', ...exiger('relances'), c.getRelancesResume);
 // Dépenses et rapports
 router.get('/depenses', ...exiger('depenses'), c.getDepenses);
 router.post('/depenses', ...exiger('depenses'), c.creerDepense);
+router.post('/depenses/justificatif', ...exiger('depenses'), upload.single('file'), uploadToCloudinary('scolarhub/justificatifs-depenses'), c.televerserJustificatif);
 router.delete('/depenses/:id', ...exiger('depenses'), c.supprimerDepense);
 router.get('/rapport', ...exiger('rapport'), c.getRapport);
 

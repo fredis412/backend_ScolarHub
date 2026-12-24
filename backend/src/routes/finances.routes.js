@@ -56,6 +56,8 @@ router.post('/caisse/operations', ...exiger('caisse', 'depenses'), c.creerOperat
 router.get('/caisse/clotures', ...exiger('clotures'), c.getClotures);
 
 // Actions sensibles
+router.get('/recus/resume', ...exiger('recu', 'rapport', 'journal'), c.getRecusResume);
+router.post('/rapports/log', ...exiger('recu', 'rapport', 'journal'), c.noterRapport);
 router.get('/encaissements', ...exiger('encaisser', 'clotures', 'journal'), c.getEncaissements);
 router.post('/versements/:id/verifier', ...exiger('clotures'), c.verifierVersement);
 router.post('/versements/:id/annuler', ...exiger('annuler'), c.annulerVersement);

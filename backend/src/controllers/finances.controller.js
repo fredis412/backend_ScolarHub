@@ -403,9 +403,14 @@ const getRecu = wrap('getRecu', async (req, res) => {
   if (!etu) return res.status(403).json({ success: false, message: 'Accès refusé.' });
   const etab = await pool.query('SELECT nom, sigle, ville, telephone, adresse FROM etablissements WHERE id = $1', [req.etablissementId]);
   const s = await situationEtudiant(req.etablissementId, etu, ver.annee_academique);
-  const imp = await pool.query(
-    `UPDATE finance_versements SET recu_impressions = COALESCE(recu_impressions, 0) + 1 WHERE id = $1 RETURNING recu_impressions`, [ver.id]);
-  const nb = nombre(imp.rows[0]?.recu_impressions) || 1;
+  let nb;
+  if (req.query.apercu) {
+    nb = Math.max(1, nombre(ver.recu_impressions) || 0); // simple aperçu à l'écran : on ne compte pas d'impression
+  } else {
+    const imp = await pool.query(
+      `UPDATE finance_versements SET recu_impressions = COALESCE(recu_impressions, 0) + 1 WHERE id = $1 RETURNING recu_impressions`, [ver.id]);
+    nb = nombre(imp.rows[0]?.recu_impressions) || 1;
+  }
   res.json({ success: true, recu: {
     numero: ver.numero_recu || numeroRecu(ver.annee_academique, ver.id), date: ver.confirmed_at || ver.created_at,
     montant: nombre(ver.montant), montant_lettres: enLettres(ver.montant),
@@ -731,6 +736,34 @@ const verifierVersement = wrap('verifierVersement', async (req, res) => {
   res.json({ success: true, message: 'Paiement validé.', versement_id: v.id, numero_recu: ok?.numero_recu });
 });
 
+
+// ═══ REÇUS & RAPPORTS ═══════════════════════════════════════════════════════
+const getRecusResume = wrap('getRecusResume', async (req, res) => {
+  const etab = req.etablissementId;
+  const annee = await anneeCourante(req);
+  const [rec, autres, log] = await Promise.all([
+    pool.query(`SELECT COUNT(numero_recu) AS n, COALESCE(SUM(montant),0) AS total FROM finance_versements
+                WHERE etablissement_id = $1 AND statut = 'reussi' AND annee_academique = $2`, [etab, annee]),
+    pool.query(`SELECT COALESCE(SUM(montant),0) AS total FROM finance_autres_recettes
+                WHERE etablissement_id = $1 AND date_operation BETWEEN $2 AND $3`, [etab, fenetreAnnee(annee).du, fenetreAnnee(annee).au])
+      .catch(() => ({ rows: [{ total: 0 }] })),
+    pool.query(`SELECT COUNT(*) FILTER (WHERE type = 'rapport' AND date_trunc('month', created_at) = date_trunc('month', NOW())) AS rapports_mois,
+                       COUNT(*) FILTER (WHERE type = 'export') AS exports
+                FROM finance_rapports_log WHERE etablissement_id = $1`, [etab])
+      .catch(() => ({ rows: [{ rapports_mois: 0, exports: 0 }] }))]);
+  res.json({ success: true, annee,
+    nb_recus: Number(rec.rows[0].n || 0), montant_recus: nombre(rec.rows[0].total),
+    recettes_annee: nombre(rec.rows[0].total) + nombre(autres.rows[0].total),
+    rapports_mois: Number(log.rows[0].rapports_mois || 0), exports: Number(log.rows[0].exports || 0) });
+});
+
+const noterRapport = wrap('noterRapport', async (req, res) => {
+  const type = req.body?.type === 'export' ? 'export' : 'rapport';
+  await pool.query(`INSERT INTO finance_rapports_log (etablissement_id, type, nom, created_by) VALUES ($1,$2,$3,$4)`,
+    [req.etablissementId, type, String(req.body?.nom || '').slice(0, 120) || null, qui(req)]).catch(() => {});
+  res.json({ success: true });
+});
+
 // ═══ CAISSE & JOURNAL : recettes (étudiants + autres) et dépenses ═══════════
 const CATEGORIES_RECETTES = ['location', 'vente', 'don', 'subvention', 'autre'];
 const LIB_CAT_DEPENSE = { pedagogique: 'Frais pédagogiques', materiel: 'Matériel', fournitures: 'Fournitures', entretien: 'Entretien',
@@ -947,7 +980,10 @@ const getVersements = wrap('getVersements', async (req, res) => {
   const r = await pool.query(
     `SELECT v.id, v.montant, v.mode, v.reference, v.numero_recu, v.statut, v.canal, v.enregistre_par, v.motif_annulation,
             v.cloture_id, COALESCE(v.confirmed_at, v.created_at) AS date, v.annee_academique,
-            e.nom, e.prenoms, e.matricule, e.filiere_nom, e.niveau
+            e.nom, e.prenoms, e.matricule, e.filiere_nom, e.niveau,
+            (SELECT COUNT(*) FROM finance_versements v2 WHERE v2.etudiant_id = v.etudiant_id AND v2.statut = 'reussi'
+               AND v2.annee_academique = v.annee_academique
+               AND (COALESCE(v2.confirmed_at, v2.created_at), v2.id) <= (COALESCE(v.confirmed_at, v.created_at), v.id)) AS rang
      FROM finance_versements v JOIN etudiants e ON e.id = v.etudiant_id
      WHERE ${w.join(' AND ')} ORDER BY COALESCE(v.confirmed_at, v.created_at) DESC LIMIT 1000`, p);
   const ok = r.rows.filter((l) => l.statut === 'reussi');
@@ -1276,6 +1312,6 @@ module.exports = {
   getEtudiants, getEtudiantDetail, encaisser, annulerVersement, getRecu,
   ajouterRemise, supprimerRemise, definirBlocage, relancer,
   getMaSituation, getSituationEnfant, payer, confirmerPaiement, webhook,
-  getDepenses, creerDepense, supprimerDepense, getRapport, getJournalCaisse, creerOperationCaisse, getEncaissements, verifierVersement, televerserJustificatif,
+  getDepenses, creerDepense, supprimerDepense, getRapport, getJournalCaisse, creerOperationCaisse, getEncaissements, verifierVersement, televerserJustificatif, getRecusResume, noterRapport,
   accesNotesBloque, accesNotesBloqueParUser, etudiantsBloques, MESSAGE_BLOCAGE,
 };

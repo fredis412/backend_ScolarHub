@@ -91,4 +91,7 @@ router.post('/depenses/justificatif', ...exiger('depenses'), upload.single('file
 router.delete('/depenses/:id', ...exiger('depenses'), c.supprimerDepense);
 router.get('/rapport', ...exiger('rapport'), c.getRapport);
 
+// Planificateur quotidien (blocage / rappels / relances automatiques)
+require('../services/finance.planificateur').demarrer();
+
 module.exports = router;

@@ -1556,6 +1556,102 @@ const refuserReinscriptionFinance = wrap('refuserReinscriptionFinance', async (r
   res.status(v.status).json(v.body);
 });
 
+// ═══ AUTOMATISATION QUOTIDIENNE (planificateur) ═════════════════════════════
+// Lancée chaque matin par services/finance.planificateur.js, seulement si « Blocage automatique »
+// est activé dans les paramètres. Trois actions, dans cet ordre de priorité, par étudiant en retard :
+//   1. blocage des notes si le retard dépasse le délai de tolérance ;
+//   2. sinon rappel avant blocage (X jours avant la date de blocage) ;
+//   3. sinon relance hebdomadaire des impayés (option « Notifier les parents en cas d'impayé »).
+async function anneeEtablissement(etab) {
+  const r = await pool.query(
+    `SELECT annee_academique FROM finance_grilles WHERE etablissement_id = $1 AND actif = TRUE ORDER BY annee_academique DESC LIMIT 1`, [etab]);
+  return r.rows[0]?.annee_academique || anneeParDefaut();
+}
+function joursDeRetard(s) {
+  const d = (s.lignes || []).flatMap((l) => l.tranches || [])
+    .filter((t) => t.statut === 'en_retard' && t.echeance).map((t) => new Date(t.echeance)).sort((a, b) => a - b)[0];
+  return d ? Math.floor((Date.now() - d.getTime()) / 86400000) : null;
+}
+// Notification à l'étudiant et à ses parents (+ SMS au parent si le canal le demande).
+async function prevenirEtudiant(e, titre, texte, canal) {
+  const faits = [];
+  if (canal !== 'sms') {
+    try {
+      if (e.user_id) await envoyerNotificationAuto(e.user_id, titre, texte, 'scolarite', { tab: 'scolarite' });
+      const p = await pool.query(
+        `SELECT p.user_id FROM parents p JOIN parent_etudiants pe ON pe.parent_id = p.id WHERE pe.etudiant_id = $1 AND p.user_id IS NOT NULL`, [e.id]);
+      for (const row of p.rows) await envoyerNotificationAuto(row.user_id, titre, texte, 'scolarite', { tab: 'scolarite' });
+      faits.push('notification');
+    } catch (err) { console.error('[auto] notif', err.message); }
+  }
+  if ((canal === 'sms' || canal === 'sms_notification') && e.tel_parent) {
+    try {
+      const rs = await envoyerSMS(e.tel_parent, `ScolarHub : ${texte}`.slice(0, 300));
+      if (!(rs && rs.success === false)) faits.push('sms');
+    } catch (err) { console.error('[auto] sms', err.message); }
+  }
+  return faits;
+}
+async function executerAutomatisation(etab, { forcer = false } = {}) {
+  const par = await chargerParametres(etab);
+  if (!par.blocage.auto) return { actif: false };
+  const jour = new Date().toISOString().slice(0, 10);
+  const marque = `Tâche automatique du ${jour}`;
+  if (!forcer) {
+    const deja = await pool.query(
+      `SELECT 1 FROM finance_parametres_historique WHERE etablissement_id = $1 AND resume LIKE $2 LIMIT 1`, [etab, `${marque}%`]);
+    if (deja.rows.length) return { actif: true, deja: true };
+  }
+  // On pose la marque tout de suite : un redémarrage du serveur ne relancera pas la tâche.
+  await pool.query('INSERT INTO finance_parametres_historique (etablissement_id, par, resume) VALUES ($1,$2,$3)',
+    [etab, 'automatique', `${marque} : en cours`]).catch(() => {});
+
+  const annee = await anneeEtablissement(etab);
+  const [etus, grilles, tot] = await Promise.all([
+    pool.query(`${SQL_ETUDIANTS} WHERE e.etablissement_id = $1`, [etab]),
+    chargerGrilles(etab, annee), totauxParEtudiant(etab, annee)]);
+  const delai = par.blocage.delai_jours;
+  const rb = par.notifications.rappel_blocage, pi = par.notifications.parents_impaye;
+  const canalRelance = ['notification', 'sms', 'sms_notification'].includes(pi.canal) ? pi.canal : 'notification'; // WhatsApp ne peut pas partir seul
+  const bilan = { bloques: 0, rappels: 0, relances: 0 };
+  for (const e of etus.rows) {
+    const s = situationPour(e, grilles, tot);
+    if (s.reste <= 0 || !(s.montant_en_retard > 0)) continue;
+    const d = joursDeRetard(s);
+    if (d === null) continue;
+    const nom = `${e.prenoms} ${e.nom}`;
+    let texte, faits = [];
+    if (!s.bloque && d > delai) {
+      await pool.query(
+        `INSERT INTO finance_blocages (etudiant_id, etablissement_id, bloque, motif, par) VALUES ($1,$2,TRUE,$3,$4)
+         ON CONFLICT (etudiant_id) DO UPDATE SET bloque = TRUE, motif = EXCLUDED.motif, par = EXCLUDED.par, depuis = NOW()`,
+        [e.id, etab, par.blocage.message, 'automatique']);
+      bilan.bloques += 1;
+      texte = `L'accès aux notes et bulletins de ${nom} est suspendu : ${fcfa(s.montant_en_retard)} FCFA de scolarité sont en retard. Merci de régulariser auprès de l'administration.`;
+      faits = await prevenirEtudiant(e, 'Accès aux notes suspendu', texte, 'notification');
+    } else if (!s.bloque && rb.actif && delai - d >= 0 && delai - d <= rb.jours) {
+      const reste = delai - d;
+      texte = `Rappel : ${fcfa(s.montant_en_retard)} FCFA de scolarité sont en retard pour ${nom}. ` +
+        (reste === 0 ? `L'accès aux notes sera suspendu demain` : `L'accès aux notes sera suspendu dans ${reste} jour${reste > 1 ? 's' : ''}`) + ` si le paiement n'est pas régularisé.`;
+      faits = await prevenirEtudiant(e, 'Rappel avant blocage des notes', texte, 'notification');
+      if (faits.length) bilan.rappels += 1;
+    } else if (!s.bloque && pi.actif) {
+      const derniere = tot.relances[String(e.id)];
+      if (derniere && Date.now() - new Date(derniere).getTime() < 7 * 86400000) continue;
+      texte = `Bonjour, il reste ${fcfa(s.reste)} FCFA de scolarité à régler pour ${nom} (dont ${fcfa(s.montant_en_retard)} FCFA en retard). Merci de passer à l'administration ou de payer depuis l'application.`;
+      faits = await prevenirEtudiant(e, 'Rappel de scolarité', texte, canalRelance);
+      if (faits.length) bilan.relances += 1;
+    } else continue;
+    if (texte) {
+      await pool.query(`INSERT INTO finance_relances (etablissement_id, etudiant_id, message, canaux, envoye_par) VALUES ($1,$2,$3,$4,$5)`,
+        [etab, e.id, texte, [...faits, 'page'], 'automatique']).catch((err) => console.error('[auto] relance', err.message));
+    }
+  }
+  await pool.query('UPDATE finance_parametres_historique SET resume = $1 WHERE etablissement_id = $2 AND resume = $3',
+    [`${marque} : ${bilan.bloques} bloqué(s), ${bilan.rappels} rappel(s), ${bilan.relances} relance(s)`, etab, `${marque} : en cours`]).catch(() => {});
+  return { actif: true, ...bilan };
+}
+
 module.exports = {
   getInscriptionsResume, getInscriptions, getReinscriptionsFinance, validerReinscriptionFinance, refuserReinscriptionFinance,
   getOptionsInscription, getFraisInscription, inscrireAvecPaiement,
@@ -1565,6 +1661,6 @@ module.exports = {
   ajouterRemise, supprimerRemise, definirBlocage, relancer,
   getMaSituation, getSituationEnfant, payer, confirmerPaiement, webhook,
   getDepenses, creerDepense, supprimerDepense, getRapport, getJournalCaisse, creerOperationCaisse, getEncaissements, verifierVersement, televerserJustificatif, getRecusResume, noterRapport,
-  getBudgets, enregistrerBudgets, getParametres, enregistrerParametres, reinitialiserParametres, getHistoriqueParametres, appliquerBlocageAuto, chargerParametres,
+  getBudgets, enregistrerBudgets, getParametres, enregistrerParametres, reinitialiserParametres, getHistoriqueParametres, appliquerBlocageAuto, chargerParametres, executerAutomatisation,
   accesNotesBloque, accesNotesBloqueParUser, etudiantsBloques, MESSAGE_BLOCAGE,
 };

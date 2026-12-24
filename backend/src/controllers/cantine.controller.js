@@ -592,7 +592,34 @@ const copierMenu = async (req, res) => {
        ORDER BY ordre, created_at`,
       ps
     );
-    if (src.rows.length === 0) {
+    let sourceRows = src.rows;
+    // Plats supprimes de la liste du jour : on retombe sur le menu qui avait ete publie ce jour-la.
+    if (sourceRows.length === 0) {
+      const pm = [source];
+      let fr = '';
+      if (repas) { pm.push(repas); fr = ` AND repas = $${pm.length}`; }
+      const menus = await pool.query(
+        `SELECT repas, plats FROM cantine_menus WHERE date = $1${fr}${etabMenu(pm, etabId)} AND publie = true`,
+        pm
+      );
+      sourceRows = [];
+      for (const m of menus.rows) {
+        const liste = Array.isArray(m.plats) ? m.plats : [];
+        liste.forEach((pl, i) => {
+          if (!pl || !pl.nom) return;
+          sourceRows.push({
+            repas: m.repas,
+            nom: String(pl.nom),
+            description: pl.description || '',
+            categorie: CATEGORIES_VALIDES.includes(pl.categorie) ? pl.categorie : 'plat_principal',
+            prix: Math.round(Number(pl.prix) || 0),
+            image_url: pl.image_url || null,
+            ordre: i,
+          });
+        });
+      }
+    }
+    if (sourceRows.length === 0) {
       return res.status(404).json({ success: false, message: 'Aucun plat a reprendre pour ce jour-la.' });
     }
 
@@ -603,7 +630,7 @@ const copierMenu = async (req, res) => {
     );
     const cle = (p) => `${p.repas}|${String(p.nom).trim().toLowerCase()}`;
     const existants = new Set(deja.rows.map(cle));
-    const aCopier = src.rows.filter((p) => !existants.has(cle(p)));
+    const aCopier = sourceRows.filter((p) => !existants.has(cle(p)));
     if (aCopier.length === 0) {
       return res.status(409).json({ success: false, message: 'Ces plats sont deja dans le menu de ce jour.' });
     }
@@ -621,7 +648,7 @@ const copierMenu = async (req, res) => {
       params
     );
 
-    const ignores = src.rows.length - aCopier.length;
+    const ignores = sourceRows.length - aCopier.length;
     const msg = `${ins.rows.length} plat${ins.rows.length > 1 ? 's' : ''} repris`
       + (ignores > 0 ? ` (${ignores} deja present${ignores > 1 ? 's' : ''})` : '')
       + '. Verifiez puis publiez le menu.';

@@ -327,12 +327,15 @@ const getEtudiantDetail = wrap('getEtudiantDetail', async (req, res) => {
 });
 
 // ═══ ENCAISSEMENT (admin) ═══════════════════════════════════════════════════
-// Le caissier est parfois enregistré par son identifiant : on affiche son e-mail à la place.
+// Le caissier est parfois enregistré par son identifiant : on affiche son nom (ou son e-mail) à la place.
 async function nomUtilisateur(valeur) {
   if (!valeur) return null;
   try {
-    const r = await pool.query('SELECT email FROM users WHERE id::text = $1', [String(valeur)]);
-    return (r.rows[0] && r.rows[0].email) || valeur;
+    const r = await pool.query('SELECT nom, prenoms, email FROM users WHERE id::text = $1', [String(valeur)]);
+    const u = r.rows[0];
+    if (!u) return valeur;
+    const complet = `${u.prenoms || ''} ${u.nom || ''}`.trim();
+    return complet || u.email || valeur;
   } catch (e) { return valeur; }
 }
 
@@ -433,7 +436,8 @@ const getRecu = wrap('getRecu', async (req, res) => {
     numero: ver.numero_recu || numeroRecu(ver.annee_academique, ver.id), date: ver.confirmed_at || ver.created_at,
     montant: nombre(ver.montant), montant_lettres: enLettres(ver.montant),
     mode: LABELS_MODE[ver.mode] || ver.mode, reference: ver.reference || ver.transaction_id,
-    caissier: ver.canal === 'caisse' ? (await nomUtilisateur(ver.enregistre_par)) : null, canal: ver.canal || 'caisse',
+    caissier: ver.canal === 'caisse' ? (await nomUtilisateur(ver.enregistre_par)) : null,
+    imprime_par: req.query.apercu ? null : await nomUtilisateur(req.user && (req.user.id || req.user.email)), canal: ver.canal || 'caisse',
     original: nb <= 1, duplicata_numero: nb <= 1 ? 0 : nb - 1,
     annee_academique: ver.annee_academique, etablissement: etab.rows[0] || {},
     etudiant: { nom: etu.nom, prenoms: etu.prenoms, matricule: etu.matricule, filiere: etu.filiere_nom, niveau: etu.niveau },
@@ -1202,7 +1206,7 @@ const getClotures = wrap('getClotures', async (req, res) => {
   const fin = jourValide(req.query.au);
   const debut = req.query.du ? jourValide(req.query.du) : new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10);
   const r = await pool.query(
-    `SELECT c.*, COALESCE(u.email, c.caissier) AS caissier_nom
+    `SELECT c.*, COALESCE(NULLIF(TRIM(COALESCE(u.prenoms, '') || ' ' || COALESCE(u.nom, '')), ''), u.email, c.caissier) AS caissier_nom
        FROM finance_clotures c LEFT JOIN users u ON u.id::text = c.caissier
       WHERE c.etablissement_id = $1 AND c.date_caisse BETWEEN $2::date AND $3::date
       ORDER BY c.date_caisse DESC, c.created_at DESC LIMIT 300`, [req.etablissementId, debut, fin]);
@@ -1225,7 +1229,7 @@ const getVersements = wrap('getVersements', async (req, res) => {
   else if (statut !== 'tous') w.push("v.statut = 'reussi'");
   else w.push("v.statut IN ('reussi','annule')");
   const r = await pool.query(
-    `SELECT v.id, v.montant, v.mode, v.reference, v.numero_recu, v.statut, v.canal, COALESCE(u.email, v.enregistre_par) AS enregistre_par, v.motif_annulation,
+    `SELECT v.id, v.montant, v.mode, v.reference, v.numero_recu, v.statut, v.canal, COALESCE(NULLIF(TRIM(COALESCE(u.prenoms, '') || ' ' || COALESCE(u.nom, '')), ''), u.email, v.enregistre_par) AS enregistre_par, v.motif_annulation,
             v.cloture_id, COALESCE(v.confirmed_at, v.created_at) AS date, v.annee_academique,
             e.nom, e.prenoms, e.matricule, e.filiere_nom, e.niveau,
             (SELECT COUNT(*) FROM finance_versements v2 WHERE v2.etudiant_id = v.etudiant_id AND v2.statut = 'reussi'

@@ -26,6 +26,7 @@ const TOUS = [
   'depenses',       // dépenses
   'rapport',        // tableau de bord / rapports
   'inscrire',       // inscrire un étudiant (étape suivante)
+  'personnel',      // personnel & salaires (Responsable Finance uniquement)
 ];
 
 const PAR_ROLE = {

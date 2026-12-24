@@ -10,6 +10,7 @@ const router = express.Router();
 const { authMiddleware } = require('../middleware/auth.middleware');
 const { exiger } = require('../middleware/finance.access');
 const c = require('../controllers/finances.controller');
+const pe = require('../controllers/personnel.controller');
 const { upload, uploadToCloudinary } = require('../middleware/upload.middleware');
 
 // Retour automatique du fournisseur de paiement (sans jeton : le fournisseur n'en a pas)
@@ -61,6 +62,14 @@ router.put('/parametres', ...exiger('grille'), c.enregistrerParametres);
 router.post('/parametres/reinitialiser', ...exiger('grille'), c.reinitialiserParametres);
 router.get('/parametres/historique', ...exiger('grille', 'grille_lecture'), c.getHistoriqueParametres);
 router.post('/parametres/blocage-auto', ...exiger('blocage'), c.appliquerBlocageAuto);
+router.get('/personnel', ...exiger('personnel'), pe.getPersonnel);
+router.post('/personnel', ...exiger('personnel'), pe.creerEmploye);
+router.put('/personnel/:id', ...exiger('personnel'), pe.modifierEmploye);
+router.delete('/personnel/:id', ...exiger('personnel'), pe.supprimerEmploye);
+router.get('/personnel/:id/salaires', ...exiger('personnel'), pe.getSalairesEmploye);
+router.get('/salaires/:mois', ...exiger('personnel'), pe.getSalairesMois);
+router.put('/salaires/:mois', ...exiger('personnel'), pe.enregistrerSalaires);
+router.post('/salaires/:mois/verser', ...exiger('personnel'), pe.verserSalaires);
 router.get('/recus/resume', ...exiger('recu', 'rapport', 'journal'), c.getRecusResume);
 router.post('/rapports/log', ...exiger('recu', 'rapport', 'journal'), c.noterRapport);
 router.get('/encaissements', ...exiger('encaisser', 'clotures', 'journal'), c.getEncaissements);

@@ -80,7 +80,7 @@ async function chargerGrilles(etab, annee) {
 }
 
 const SQL_ETUDIANTS = `
-  SELECT e.id, e.user_id, e.matricule, e.nom, e.prenoms, e.filiere_id, e.filiere_nom,
+  SELECT e.id, e.user_id, e.etablissement_id, e.matricule, e.nom, e.prenoms, e.filiere_id, e.filiere_nom,
          e.niveau, e.tel_parent, e.photo_carte_url, f.domaine
   FROM etudiants e LEFT JOIN filieres f ON f.id = e.filiere_id`;
 
@@ -338,6 +338,11 @@ const encaisser = wrap('encaisser', async (req, res) => {
   const m = nombre(montant);
   if (!etudiant_id || !(m > 0)) return res.status(400).json({ success: false, message: 'Étudiant et montant requis.' });
   if (!MODES_MANUELS.includes(mode || 'especes')) return res.status(400).json({ success: false, message: 'Mode de paiement invalide.' });
+  {
+    const par = await chargerParametres(req.etablissementId);
+    const mo = par.moyens.find((x) => x.cle === (mode || 'especes'));
+    if (mo && mo.actif === false) return res.status(400).json({ success: false, message: `Le moyen de paiement « ${mo.label} » est désactivé dans les paramètres financiers.` });
+  }
   if (['virement', 'cheque'].includes(mode) && !String(reference || '').trim()) {
     return res.status(400).json({ success: false, message: mode === 'cheque' ? 'Le numéro du chèque est obligatoire.' : 'La référence du virement est obligatoire.' });
   }
@@ -379,6 +384,10 @@ const encaisser = wrap('encaisser', async (req, res) => {
 });
 
 async function notifierPaiement(etu, m) {
+  if (etu.etablissement_id) {
+    const par = await chargerParametres(etu.etablissement_id);
+    if (par.notifications.paiement_reussi.actif === false) return;
+  }
   const texte = `Votre paiement de ${m} FCFA a bien été enregistré. Merci.`;
   if (etu.user_id) await envoyerNotificationAuto(etu.user_id, 'Paiement reçu', texte, 'scolarite', { tab: 'scolarite' });
 }
@@ -442,6 +451,8 @@ const definirBlocage = wrap('definirBlocage', async (req, res) => {
   const { etudiant_ids, bloque, motif } = req.body || {};
   const ids = Array.isArray(etudiant_ids) ? etudiant_ids : [];
   if (!ids.length) return res.status(400).json({ success: false, message: 'Aucun étudiant sélectionné.' });
+  const parB = await chargerParametres(req.etablissementId);
+  const motifBlocage = (!motif || motif === 'Scolarité à régulariser') ? parB.blocage.message : motif;
   let n = 0;
   for (const id of ids) {
     const etu = await trouverEtudiant(req.etablissementId, id);
@@ -452,7 +463,7 @@ const definirBlocage = wrap('definirBlocage', async (req, res) => {
       await pool.query(
         `INSERT INTO finance_blocages (etudiant_id, etablissement_id, bloque, motif, par) VALUES ($1,$2,TRUE,$3,$4)
          ON CONFLICT (etudiant_id) DO UPDATE SET bloque = TRUE, motif = EXCLUDED.motif, par = EXCLUDED.par, depuis = NOW()`,
-        [etu.id, req.etablissementId, motif || 'Scolarité à régulariser', qui(req)]);
+        [etu.id, req.etablissementId, motifBlocage, qui(req)]);
     }
     n += 1;
   }
@@ -736,6 +747,144 @@ const verifierVersement = wrap('verifierVersement', async (req, res) => {
   res.json({ success: true, message: 'Paiement validé.', versement_id: v.id, numero_recu: ok?.numero_recu });
 });
 
+
+
+// ═══ PARAMÈTRES FINANCIERS ══════════════════════════════════════════════════
+const MOYENS_DEFAUT = [
+  { cle: 'especes', label: 'Espèces (Caisse)', actif: true },
+  { cle: 'orange_money', label: 'Orange Money', actif: true },
+  { cle: 'moov_money', label: 'Moov Money', actif: true },
+  { cle: 'wave', label: 'Wave', actif: true },
+  { cle: 'virement', label: 'Virement bancaire', actif: true },
+  { cle: 'cheque', label: 'Chèque', actif: true },
+];
+function parametresParDefaut() {
+  return {
+    moyens: MOYENS_DEFAUT.map((m) => ({ ...m })),
+    tranches: [
+      { seuil: '0 – 50 000 FCFA', modes: ['especes', 'orange_money', 'moov_money'] },
+      { seuil: '50 001 – 100 000 FCFA', modes: ['especes', 'virement'] },
+      { seuil: '> 100 000 FCFA', modes: ['virement', 'cheque'] },
+    ],
+    notifications: {
+      parents_impaye: { actif: true, canal: 'notification' },
+      rappel_blocage: { actif: true, jours: 3 },
+      paiement_reussi: { actif: true, canal: 'notification' },
+    },
+    blocage: { delai_jours: 7, auto: false, message: 'Paiement en retard. Vos notes seront bloquées à l\u2019issue du délai de tolérance.' },
+    compta: { devise: 'FCFA', compte_defaut: 'Caisse Principale', arrondi: 'unite_superieure' },
+  };
+}
+function fusionner(defaut, saisi) {
+  if (Array.isArray(defaut)) return Array.isArray(saisi) ? saisi : defaut;
+  if (defaut && typeof defaut === 'object') {
+    const o = {};
+    for (const k of Object.keys(defaut)) o[k] = fusionner(defaut[k], saisi && typeof saisi === 'object' ? saisi[k] : undefined);
+    return o;
+  }
+  return saisi === undefined || saisi === null ? defaut : saisi;
+}
+async function chargerParametres(etab) {
+  const d = parametresParDefaut();
+  try {
+    const r = await pool.query('SELECT donnees FROM finance_parametres WHERE etablissement_id = $1', [etab]);
+    const p = fusionner(d, r.rows[0]?.donnees || {});
+    // un moyen ajouté plus tard dans le code reste visible même s'il manque dans la base
+    for (const m of MOYENS_DEFAUT) if (!p.moyens.some((x) => x.cle === m.cle)) p.moyens.push({ ...m, actif: false });
+    return p;
+  } catch (e) { return d; }
+}
+function nettoyerParametres(b) {
+  const d = parametresParDefaut();
+  const p = fusionner(d, b || {});
+  const cles = MOYENS_DEFAUT.map((m) => m.cle);
+  p.moyens = p.moyens.filter((m) => cles.includes(m.cle)).map((m) => ({ cle: m.cle, label: String(m.label || '').trim().slice(0, 40) || MOYENS_DEFAUT.find((x) => x.cle === m.cle).label, actif: m.actif !== false }));
+  if (!p.moyens.some((m) => m.actif)) throw new Error('Au moins un moyen de paiement doit rester actif.');
+  p.tranches = p.tranches.slice(0, 3).map((t) => ({ seuil: String(t.seuil || '').slice(0, 40), modes: (Array.isArray(t.modes) ? t.modes : []).filter((x) => cles.includes(x)) }));
+  const n = p.notifications;
+  for (const k of ['parents_impaye', 'paiement_reussi']) {
+    n[k].actif = n[k].actif !== false;
+    if (!['notification', 'sms', 'whatsapp', 'sms_notification'].includes(n[k].canal)) n[k].canal = 'notification';
+  }
+  n.rappel_blocage.actif = n.rappel_blocage.actif !== false;
+  n.rappel_blocage.jours = Math.min(30, Math.max(1, Math.round(Number(n.rappel_blocage.jours) || 3)));
+  p.blocage.delai_jours = Math.min(180, Math.max(0, Math.round(Number(p.blocage.delai_jours) || 0)));
+  p.blocage.auto = p.blocage.auto === true;
+  p.blocage.message = String(p.blocage.message || '').trim().slice(0, 300) || d.blocage.message;
+  if (!['unite_superieure', 'unite_inferieure', 'plus_proche', 'aucun'].includes(p.compta.arrondi)) p.compta.arrondi = 'unite_superieure';
+  if (!['Caisse Principale', 'Banque', 'Mobile Money'].includes(p.compta.compte_defaut)) p.compta.compte_defaut = 'Caisse Principale';
+  p.compta.devise = 'FCFA';
+  return p;
+}
+function resumerChangements(avant, apres) {
+  const l = [];
+  const act = (p) => p.moyens.filter((m) => m.actif).map((m) => m.cle).join(',');
+  if (act(avant) !== act(apres)) l.push('moyens de paiement');
+  if (JSON.stringify(avant.moyens.map((m) => m.label)) !== JSON.stringify(apres.moyens.map((m) => m.label))) l.push('noms des moyens');
+  if (JSON.stringify(avant.tranches) !== JSON.stringify(apres.tranches)) l.push('règles par tranche');
+  if (JSON.stringify(avant.notifications) !== JSON.stringify(apres.notifications)) l.push('notifications');
+  if (JSON.stringify(avant.blocage) !== JSON.stringify(apres.blocage)) l.push('blocage des notes');
+  if (JSON.stringify(avant.compta) !== JSON.stringify(apres.compta)) l.push('comptabilité');
+  return l;
+}
+async function noterHistorique(req, resume) {
+  await pool.query('INSERT INTO finance_parametres_historique (etablissement_id, par, resume) VALUES ($1,$2,$3)',
+    [req.etablissementId, qui(req), resume]).catch(() => {});
+}
+const getParametres = wrap('getParametres', async (req, res) => {
+  res.json({ success: true, parametres: await chargerParametres(req.etablissementId), annee: await anneeCourante(req) });
+});
+const enregistrerParametres = wrap('enregistrerParametres', async (req, res) => {
+  let p;
+  try { p = nettoyerParametres(req.body?.parametres); } catch (e) { return res.status(400).json({ success: false, message: e.message }); }
+  const avant = await chargerParametres(req.etablissementId);
+  try {
+    await pool.query(
+      `INSERT INTO finance_parametres (etablissement_id, donnees, updated_by, updated_at) VALUES ($1,$2,$3,NOW())
+       ON CONFLICT (etablissement_id) DO UPDATE SET donnees = EXCLUDED.donnees, updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+      [req.etablissementId, JSON.stringify(p), qui(req)]);
+  } catch (e) {
+    return res.status(500).json({ success: false, message: "La table des paramètres n'existe pas encore (SQL à exécuter dans Supabase)." });
+  }
+  const ch = resumerChangements(avant, p);
+  if (ch.length) await noterHistorique(req, `Modification : ${ch.join(', ')}`);
+  res.json({ success: true, parametres: p });
+});
+const reinitialiserParametres = wrap('reinitialiserParametres', async (req, res) => {
+  await pool.query('DELETE FROM finance_parametres WHERE etablissement_id = $1', [req.etablissementId]).catch(() => {});
+  await noterHistorique(req, 'Paramètres réinitialisés par défaut');
+  res.json({ success: true, parametres: parametresParDefaut() });
+});
+const getHistoriqueParametres = wrap('getHistoriqueParametres', async (req, res) => {
+  const r = await pool.query(
+    'SELECT id, par, resume, created_at FROM finance_parametres_historique WHERE etablissement_id = $1 ORDER BY created_at DESC, id DESC LIMIT 100',
+    [req.etablissementId]).catch(() => ({ rows: [] }));
+  res.json({ success: true, data: r.rows });
+});
+// Applique le blocage aux étudiants dont le retard dépasse le délai de tolérance.
+const appliquerBlocageAuto = wrap('appliquerBlocageAuto', async (req, res) => {
+  const par = await chargerParametres(req.etablissementId);
+  const annee = await anneeCourante(req);
+  const [etus, grilles, tot] = await Promise.all([
+    pool.query(`${SQL_ETUDIANTS} WHERE e.etablissement_id = $1`, [req.etablissementId]),
+    chargerGrilles(req.etablissementId, annee), totauxParEtudiant(req.etablissementId, annee)]);
+  let n = 0;
+  for (const e of etus.rows) {
+    const s = situationPour(e, grilles, tot);
+    if (s.bloque || !(s.montant_en_retard > 0)) continue;
+    const tr = (s.lignes || []).flatMap((l) => l.tranches || []).filter((t) => t.statut === 'en_retard' && t.echeance).map((t) => new Date(t.echeance)).sort((a, b) => a - b)[0];
+    if (!tr) continue;
+    const jours = Math.floor((Date.now() - tr.getTime()) / 86400000);
+    if (jours <= par.blocage.delai_jours) continue;
+    await pool.query(
+      `INSERT INTO finance_blocages (etudiant_id, etablissement_id, bloque, motif, par) VALUES ($1,$2,TRUE,$3,$4)
+       ON CONFLICT (etudiant_id) DO UPDATE SET bloque = TRUE, motif = EXCLUDED.motif, par = EXCLUDED.par, depuis = NOW()`,
+      [e.id, req.etablissementId, par.blocage.message, qui(req)]);
+    n += 1;
+  }
+  if (n) await noterHistorique(req, `Blocage automatique appliqué à ${n} étudiant(s) (délai ${par.blocage.delai_jours} j)`);
+  res.json({ success: true, bloques: n, delai: par.blocage.delai_jours });
+});
 
 // ═══ REÇUS & RAPPORTS ═══════════════════════════════════════════════════════
 const getRecusResume = wrap('getRecusResume', async (req, res) => {
@@ -1313,5 +1462,6 @@ module.exports = {
   ajouterRemise, supprimerRemise, definirBlocage, relancer,
   getMaSituation, getSituationEnfant, payer, confirmerPaiement, webhook,
   getDepenses, creerDepense, supprimerDepense, getRapport, getJournalCaisse, creerOperationCaisse, getEncaissements, verifierVersement, televerserJustificatif, getRecusResume, noterRapport,
+  getParametres, enregistrerParametres, reinitialiserParametres, getHistoriqueParametres, appliquerBlocageAuto, chargerParametres,
   accesNotesBloque, accesNotesBloqueParUser, etudiantsBloques, MESSAGE_BLOCAGE,
 };

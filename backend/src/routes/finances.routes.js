@@ -11,6 +11,7 @@ const { authMiddleware } = require('../middleware/auth.middleware');
 const { exiger } = require('../middleware/finance.access');
 const c = require('../controllers/finances.controller');
 const pe = require('../controllers/personnel.controller');
+const rh = require('../controllers/personnel_rh.controller');
 const { upload, uploadToCloudinary } = require('../middleware/upload.middleware');
 
 // Retour automatique du fournisseur de paiement (sans jeton : le fournisseur n'en a pas)
@@ -73,6 +74,17 @@ router.get('/personnel/:id/salaires', ...exiger('personnel'), pe.getSalairesEmpl
 router.get('/salaires/:mois', ...exiger('personnel'), pe.getSalairesMois);
 router.put('/salaires/:mois', ...exiger('personnel'), pe.enregistrerSalaires);
 router.post('/salaires/:mois/verser', ...exiger('personnel'), pe.verserSalaires);
+
+// Personnel : avances, congés, évaluations
+router.get('/rh/avances', ...exiger('personnel'), rh.getAvances);
+router.post('/rh/avances', ...exiger('personnel'), rh.creerAvance);
+router.delete('/rh/avances/:id', ...exiger('personnel'), rh.annulerAvance);
+router.get('/rh/conges', ...exiger('personnel'), rh.getConges);
+router.post('/rh/conges', ...exiger('personnel'), rh.creerConge);
+router.delete('/rh/conges/:id', ...exiger('personnel'), rh.annulerConge);
+router.get('/rh/evaluations', ...exiger('personnel'), rh.getEvaluations);
+router.post('/rh/evaluations', ...exiger('personnel'), rh.creerEvaluation);
+router.delete('/rh/evaluations/:id', ...exiger('personnel'), rh.supprimerEvaluation);
 router.get('/recus/resume', ...exiger('recu', 'rapport', 'journal'), c.getRecusResume);
 router.post('/rapports/log', ...exiger('recu', 'rapport', 'journal'), c.noterRapport);
 router.get('/encaissements', ...exiger('encaisser', 'clotures', 'journal'), c.getEncaissements);

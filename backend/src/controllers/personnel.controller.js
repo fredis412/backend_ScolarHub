@@ -2,6 +2,7 @@
 // Personnel & Salaires : employés (administration, professeurs, vigiles et ménagères),
 // calcul mensuel des salaires et versement (chaque versement crée une dépense « salaires »).
 const pool = require('../config/db');
+const { retenuesAuto, imputerRemboursement } = require('../services/personnel.rh');
 
 const wrap = (nom, fn) => async (req, res) => {
   try { await fn(req, res); }
@@ -31,6 +32,8 @@ const employe = (r) => ({
 const ligne = (r) => ({
   id: r.id, personnel_id: r.personnel_id, mois: r.mois, heures: nombre(r.heures), jours_absence: Number(r.jours_absence) || 0,
   base: nombre(r.base), primes: nombre(r.primes), retenues: nombre(r.retenues), brut: nombre(r.brut), net: nombre(r.net),
+  retenue_avances: nombre(r.retenue_avances), retenue_conges: nombre(r.retenue_conges),
+  retenues_total: nombre(r.retenues) + nombre(r.retenue_avances) + nombre(r.retenue_conges),
   observation: r.observation || '', statut: r.statut, paye_le: r.paye_le || null, mode: r.mode || null,
 });
 
@@ -179,10 +182,17 @@ const getSalairesMois = wrap('getSalairesMois', async (req, res) => {
     pool.query(`SELECT * FROM finance_personnel WHERE etablissement_id = $1 AND (statut = 'actif' OR id IN (SELECT personnel_id FROM finance_salaires WHERE mois = $2 AND etablissement_id = $1)) ORDER BY categorie, nom`, [etab, mois]),
     pool.query('SELECT * FROM finance_salaires WHERE etablissement_id = $1 AND mois = $2', [etab, mois])]);
   const parEmp = new Map(sal.rows.map((r) => [String(r.personnel_id), ligne(r)]));
-  const lignes = emp.rows.map((r) => ({
-    employe: employe(r),
-    ligne: parEmp.get(String(r.id)) || { id: null, personnel_id: r.id, mois, heures: 0, jours_absence: 0, base: 0, primes: 0, retenues: 0, brut: 0, net: 0, observation: '', statut: null },
-  }));
+  const auto = await retenuesAuto(etab, mois, emp.rows);
+  const lignes = emp.rows.map((r) => {
+    const l = parEmp.get(String(r.id)) || { id: null, personnel_id: r.id, mois, heures: 0, jours_absence: 0, base: 0, primes: 0, retenues: 0, retenue_avances: 0, retenue_conges: 0, retenues_total: 0, brut: 0, net: 0, observation: '', statut: null };
+    if (l.statut !== 'paye') {
+      // Avances à rembourser et congés sans solde : calculés automatiquement pour les salaires non versés.
+      const a = auto.get(String(r.id)) || { avances: 0, conges: 0 };
+      l.retenue_avances = a.avances; l.retenue_conges = a.conges;
+      l.retenues_total = l.retenues + a.avances + a.conges;
+    }
+    return { employe: employe(r), ligne: l };
+  });
   res.json({ success: true, mois, lignes });
 });
 
@@ -192,6 +202,8 @@ const enregistrerSalaires = wrap('enregistrerSalaires', async (req, res) => {
   const lignes = Array.isArray(req.body?.lignes) ? req.body.lignes : [];
   const etab = req.etablissementId;
   let n = 0; let ignorees = 0;
+  const tous = await pool.query('SELECT * FROM finance_personnel WHERE etablissement_id = $1', [etab]);
+  const auto = await retenuesAuto(etab, mois, tous.rows);
   for (const l of lignes) {
     const p = await pool.query('SELECT * FROM finance_personnel WHERE id = $1 AND etablissement_id = $2', [l.personnel_id, etab]);
     const emp = p.rows[0];
@@ -202,14 +214,16 @@ const enregistrerSalaires = wrap('enregistrerSalaires', async (req, res) => {
     const base = emp.mode_paiement === 'horaire' ? Math.round(heures * nombre(emp.salaire)) : nombre(emp.salaire);
     const primes = Math.max(0, nombre(l.primes));
     const retenues = Math.max(0, nombre(l.retenues));
+    const a = auto.get(String(emp.id)) || { avances: 0, conges: 0 };
     const brut = base + primes;
-    const net = Math.max(0, brut - retenues);
+    const net = Math.max(0, brut - retenues - a.avances - a.conges);
     await pool.query(
-      `INSERT INTO finance_salaires (etablissement_id, personnel_id, mois, heures, jours_absence, base, primes, retenues, brut, net, observation, statut, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'calcule',$12)
+      `INSERT INTO finance_salaires (etablissement_id, personnel_id, mois, heures, jours_absence, base, primes, retenues, retenue_avances, retenue_conges, brut, net, observation, statut, created_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'calcule',$14)
        ON CONFLICT (personnel_id, mois) DO UPDATE SET heures = EXCLUDED.heures, jours_absence = EXCLUDED.jours_absence, base = EXCLUDED.base,
-         primes = EXCLUDED.primes, retenues = EXCLUDED.retenues, brut = EXCLUDED.brut, net = EXCLUDED.net, observation = EXCLUDED.observation`,
-      [etab, emp.id, mois, heures, Math.max(0, Math.round(nombre(l.jours_absence))), base, primes, retenues, brut, net, String(l.observation || '').slice(0, 200), qui(req)]);
+         primes = EXCLUDED.primes, retenues = EXCLUDED.retenues, retenue_avances = EXCLUDED.retenue_avances, retenue_conges = EXCLUDED.retenue_conges,
+         brut = EXCLUDED.brut, net = EXCLUDED.net, observation = EXCLUDED.observation`,
+      [etab, emp.id, mois, heures, Math.max(0, Math.round(nombre(l.jours_absence))), base, primes, retenues, a.avances, a.conges, brut, net, String(l.observation || '').slice(0, 200), qui(req)]);
     n += 1;
   }
   res.json({ success: true, enregistres: n, ignores: ignorees });
@@ -233,6 +247,9 @@ const verserSalaires = wrap('verserSalaires', async (req, res) => {
        VALUES ($1,$2,'salaires',$3,CURRENT_DATE,$4,$5,$6,$7,$8) RETURNING id`,
       [etab, `Salaire ${mois} - ${nom}`, nombre(s.net), nom, qui(req), mode, 'Versement de salaire', `SAL-${mois}-${s.matricule}`]);
     await pool.query(`UPDATE finance_salaires SET statut = 'paye', paye_le = NOW(), mode = $2, depense_id = $3 WHERE id = $1`, [s.id, mode, d.rows[0].id]);
+    // Avance remboursée par ce salaire (jamais plus que ce que le salaire a réellement couvert).
+    const rembourse = Math.min(nombre(s.retenue_avances), Math.max(0, nombre(s.brut) - nombre(s.retenues) - nombre(s.retenue_conges)));
+    if (rembourse > 0) await imputerRemboursement(etab, s.personnel_id, rembourse);
     total += nombre(s.net);
   }
   res.json({ success: true, verses: r.rows.length, total });

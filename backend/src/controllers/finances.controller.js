@@ -479,9 +479,45 @@ const fcfa = (n) => Number(n).toLocaleString('fr-FR').replace(/ | /g, ' ');
 
 // Relance : notification (étudiant + parent), SMS (parent), lien WhatsApp (envoi par l'admin).
 // La relance est aussi enregistrée : elle apparaît sur la page « Ma scolarité » de l'étudiant et du parent.
+// Adresses e-mail réelles de l'étudiant et de ses parents (les adresses factices « @sans-email » sont ignorées).
+async function adressesEmail(e) {
+  const r = await pool.query(
+    `SELECT u.email FROM users u WHERE u.id = $1
+     UNION
+     SELECT u2.email FROM parents p JOIN parent_etudiants pe ON pe.parent_id = p.id JOIN users u2 ON u2.id = p.user_id WHERE pe.etudiant_id = $2`,
+    [e.user_id || null, e.id]);
+  const vues = new Set();
+  for (const row of r.rows) {
+    const m = String(row.email || '').trim().toLowerCase();
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(m) && !/@sans-email\.scolarhub$/.test(m)) vues.add(m);
+  }
+  return [...vues];
+}
+// Envoie le rappel par e-mail avec le service d'e-mails existant (le même que « mot de passe oublié »).
+async function envoyerEmailsRelance(etab, e, texte) {
+  const emailService = require('../services/email.service');
+  const adresses = await adressesEmail(e);
+  let envoyes = 0;
+  for (const to of adresses) {
+    const rs = await emailService.envoyer(to, 'ScolarHub - Rappel de scolarité', {
+      etablissementId: etab,
+      modele: {
+        titre: 'Rappel de scolarité',
+        sousTitre: `${e.prenoms} ${e.nom}`,
+        salutation: 'Bonjour,',
+        preheader: String(texte).slice(0, 120),
+        blocs: [{ type: 'p', texte }],
+      },
+      text: `${texte}\n\nScolarHub`,
+    });
+    if (rs && rs.success) envoyes += 1;
+    else console.error('[relancer] email échoué :', rs && rs.error);
+  }
+  return envoyes;
+}
 const relancer = wrap('relancer', async (req, res) => {
   const { etudiant_ids, tous_impayes, canaux, message } = req.body || {};
-  const choix = (Array.isArray(canaux) ? canaux : ['notification']).filter((c) => ['notification', 'sms', 'whatsapp'].includes(c));
+  const choix = (Array.isArray(canaux) ? canaux : ['notification']).filter((c) => ['notification', 'sms', 'whatsapp', 'email'].includes(c));
   if (!choix.length) return res.status(400).json({ success: false, message: 'Choisis au moins un canal.' });
   const annee = await anneeCourante(req);
   const [etus, grilles, tot] = await Promise.all([
@@ -491,7 +527,7 @@ const relancer = wrap('relancer', async (req, res) => {
   const cibles = etus.rows.filter((e) => tous_impayes ? situationPour(e, grilles, tot).reste > 0 : ciblesIds.has(String(e.id)));
   if (!cibles.length) return res.status(400).json({ success: false, message: 'Aucun étudiant à relancer.' });
 
-  const bilan = { notifications: 0, sms: 0, whatsapp: [], ignores: 0 };
+  const bilan = { notifications: 0, sms: 0, emails: 0, whatsapp: [], ignores: 0 };
   for (const e of cibles) {
     const s = situationPour(e, grilles, tot);
     if (s.reste <= 0) { bilan.ignores += 1; continue; }
@@ -514,6 +550,12 @@ const relancer = wrap('relancer', async (req, res) => {
         if (rs && rs.success === false) console.error('[relancer] sms', rs.error);
         else { bilan.sms += 1; faits.push('sms'); }
       } catch (err) { console.error('[relancer] sms', err.message); }
+    }
+    if (choix.includes('email')) {
+      try {
+        const nb = await envoyerEmailsRelance(req.etablissementId, e, texte);
+        if (nb > 0) { bilan.emails += 1; faits.push('email'); }
+      } catch (err) { console.error('[relancer] email', err.message); }
     }
     if (choix.includes('whatsapp')) {
       const num = numeroWhatsApp(e.tel_parent);

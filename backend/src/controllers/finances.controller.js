@@ -894,6 +894,43 @@ const appliquerBlocageAuto = wrap('appliquerBlocageAuto', async (req, res) => {
   res.json({ success: true, bloques: n, delai: par.blocage.delai_jours });
 });
 
+
+// ═══ BUDGETS DES DÉPENSES ═══════════════════════════════════════════════════
+const getBudgets = wrap('getBudgets', async (req, res) => {
+  const annee = await anneeCourante(req);
+  const f = fenetreAnnee(annee);
+  const [b, d] = await Promise.all([
+    pool.query('SELECT categorie, montant FROM finance_budgets WHERE etablissement_id = $1 AND annee_academique = $2', [req.etablissementId, annee])
+      .catch(() => ({ rows: [], manquant: true })),
+    pool.query('SELECT categorie, COALESCE(SUM(montant),0) AS total FROM finance_depenses WHERE etablissement_id = $1 AND date_depense BETWEEN $2 AND $3 GROUP BY categorie',
+      [req.etablissementId, f.du, f.au])]);
+  const bud = new Map(b.rows.map((r) => [r.categorie, nombre(r.montant)]));
+  const dep = new Map(d.rows.map((r) => [r.categorie, nombre(r.total)]));
+  const categories = CATEGORIES_DEPENSES.map((c) => ({ cle: c, label: LIB_CAT_DEPENSE[c] || c, budget: bud.get(c) || 0, depense: dep.get(c) || 0 }));
+  res.json({ success: true, annee, categories, table_manquante: !!b.manquant });
+});
+const enregistrerBudgets = wrap('enregistrerBudgets', async (req, res) => {
+  const annee = await anneeCourante(req);
+  const saisi = (req.body && req.body.budgets) || {};
+  try {
+    for (const c of CATEGORIES_DEPENSES) {
+      if (!(c in saisi)) continue;
+      const m = Math.max(0, Math.round(nombre(saisi[c])));
+      if (m === 0) {
+        await pool.query('DELETE FROM finance_budgets WHERE etablissement_id = $1 AND annee_academique = $2 AND categorie = $3', [req.etablissementId, annee, c]);
+      } else {
+        await pool.query(
+          `INSERT INTO finance_budgets (etablissement_id, annee_academique, categorie, montant, updated_by, updated_at) VALUES ($1,$2,$3,$4,$5,NOW())
+           ON CONFLICT (etablissement_id, annee_academique, categorie) DO UPDATE SET montant = EXCLUDED.montant, updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+          [req.etablissementId, annee, c, m, qui(req)]);
+      }
+    }
+  } catch (e) {
+    return res.status(500).json({ success: false, message: "La table des budgets n'existe pas encore (SQL à exécuter dans Supabase)." });
+  }
+  res.json({ success: true });
+});
+
 // ═══ REÇUS & RAPPORTS ═══════════════════════════════════════════════════════
 const getRecusResume = wrap('getRecusResume', async (req, res) => {
   const etab = req.etablissementId;
@@ -1470,6 +1507,6 @@ module.exports = {
   ajouterRemise, supprimerRemise, definirBlocage, relancer,
   getMaSituation, getSituationEnfant, payer, confirmerPaiement, webhook,
   getDepenses, creerDepense, supprimerDepense, getRapport, getJournalCaisse, creerOperationCaisse, getEncaissements, verifierVersement, televerserJustificatif, getRecusResume, noterRapport,
-  getParametres, enregistrerParametres, reinitialiserParametres, getHistoriqueParametres, appliquerBlocageAuto, chargerParametres,
+  getBudgets, enregistrerBudgets, getParametres, enregistrerParametres, reinitialiserParametres, getHistoriqueParametres, appliquerBlocageAuto, chargerParametres,
   accesNotesBloque, accesNotesBloqueParUser, etudiantsBloques, MESSAGE_BLOCAGE,
 };

@@ -57,6 +57,8 @@ router.post('/caisse/operations', ...exiger('caisse', 'depenses'), c.creerOperat
 router.get('/caisse/clotures', ...exiger('clotures'), c.getClotures);
 
 // Actions sensibles
+router.get('/budgets', ...exiger('depenses', 'grille'), c.getBudgets);
+router.put('/budgets', ...exiger('grille'), c.enregistrerBudgets);
 router.get('/parametres', ...exiger('etudiants', 'encaisser', 'caisse', 'journal', 'recu', 'grille', 'grille_lecture', 'remises', 'annuler', 'blocage', 'relances', 'depenses', 'rapport', 'inscrire'), c.getParametres);
 router.put('/parametres', ...exiger('grille'), c.enregistrerParametres);
 router.post('/parametres/reinitialiser', ...exiger('grille'), c.reinitialiserParametres);

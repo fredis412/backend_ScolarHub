@@ -856,9 +856,17 @@ const reinitialiserParametres = wrap('reinitialiserParametres', async (req, res)
   res.json({ success: true, parametres: parametresParDefaut() });
 });
 const getHistoriqueParametres = wrap('getHistoriqueParametres', async (req, res) => {
-  const r = await pool.query(
-    'SELECT id, par, resume, created_at FROM finance_parametres_historique WHERE etablissement_id = $1 ORDER BY created_at DESC, id DESC LIMIT 100',
-    [req.etablissementId]).catch(() => ({ rows: [] }));
+  // « par » contient l'identifiant du compte : on le remplace par l'adresse e-mail quand elle existe.
+  let r = await pool.query(
+    `SELECT h.id, COALESCE(u.email, h.par) AS par, h.resume, h.created_at
+     FROM finance_parametres_historique h LEFT JOIN users u ON u.id::text = h.par
+     WHERE h.etablissement_id = $1 ORDER BY h.created_at DESC, h.id DESC LIMIT 100`,
+    [req.etablissementId]).catch(() => null);
+  if (!r) {
+    r = await pool.query(
+      'SELECT id, par, resume, created_at FROM finance_parametres_historique WHERE etablissement_id = $1 ORDER BY created_at DESC, id DESC LIMIT 100',
+      [req.etablissementId]).catch(() => ({ rows: [] }));
+  }
   res.json({ success: true, data: r.rows });
 });
 // Applique le blocage aux étudiants dont le retard dépasse le délai de tolérance.

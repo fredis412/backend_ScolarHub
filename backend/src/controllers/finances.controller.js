@@ -95,17 +95,21 @@ async function totauxParEtudiant(etab, annee) {
                 WHERE etablissement_id = $1 GROUP BY etudiant_id`, [etab]),
   ]);
   const m = (rows, f) => Object.fromEntries(rows.map((r) => [r.k, f(r)]));
+  // Affectés de l'État : aucun frais, aucun impayé (table absente avant la migration : personne n'est exonéré).
+  let aff = { rows: [] };
+  try { aff = await pool.query('SELECT etudiant_id::text AS k FROM finance_affectes WHERE etablissement_id = $1', [etab]); } catch (e) { /* table absente */ }
   return { remises: m(rem.rows, (r) => nombre(r.s)), paye: m(ver.rows, (r) => nombre(r.s)),
-    blocages: m(blo.rows, (r) => r.motif || ''), relances: m(rel.rows, (r) => r.d) };
+    blocages: m(blo.rows, (r) => r.motif || ''), relances: m(rel.rows, (r) => r.d), affectes: m(aff.rows, () => true) };
 }
 
 function situationPour(etu, grilles, tot) {
   const k = String(etu.id);
-  const app = grilles.filter((g) => grilleApplicable(g, etu));
-  const s = calculerSituation({ grilles: app, remises: tot.remises[k] || 0, paye: tot.paye[k] || 0 });
+  const affecte = !!(tot.affectes && tot.affectes[k]);
+  const app = affecte ? [] : grilles.filter((g) => grilleApplicable(g, etu)); // affecté de l'État : rien à payer
+  const s = calculerSituation({ grilles: app, remises: affecte ? 0 : (tot.remises[k] || 0), paye: tot.paye[k] || 0 });
   const fraisInsc = app.filter((g) => g.actif !== false).reduce((t, g) => t + (g.type === 'scolarite' ? nombre(g.frais_inscription) : 0), 0)
     || app.filter((g) => g.type === 'inscription' && g.actif !== false).reduce((t, g) => t + nombre(g.montant_total), 0);
-  return { ...s, frais_inscription: fraisInsc, bloque: Object.prototype.hasOwnProperty.call(tot.blocages, k),
+  return { ...s, affecte, frais_inscription: fraisInsc, bloque: !affecte && Object.prototype.hasOwnProperty.call(tot.blocages, k),
     motif_blocage: tot.blocages[k] || null, derniere_relance: tot.relances[k] || null };
 }
 
@@ -298,7 +302,7 @@ const getEtudiants = wrap('getEtudiants', async (req, res) => {
       }
       return { id: e.id, en_retard_depuis: depuis, tranche_due: trancheDue, matricule: e.matricule, nom: e.nom, prenoms: e.prenoms, filiere_nom: e.filiere_nom,
         niveau: e.niveau, tel_parent: e.tel_parent, photo_carte_url: e.photo_carte_url || null, total_du: s.net_a_payer, paye: s.paye, reste: s.reste,
-        montant_en_retard: s.montant_en_retard, statut: s.statut, bloque: s.bloque, derniere_relance: s.derniere_relance };
+        montant_en_retard: s.montant_en_retard, statut: s.statut, bloque: s.bloque, derniere_relance: s.derniere_relance, affecte: s.affecte };
     });
   if (statut === 'impayes') lignes = lignes.filter((l) => l.reste > 0);
   else if (statut) lignes = lignes.filter((l) => l.statut === statut);
@@ -1316,6 +1320,45 @@ function creerEtudiantExistant(req, donnees) {
   });
 }
 
+// ── Affectés de l'État (quittance Campus Faso) ─────────────────────────────
+function lireQuittance(numero, date) {
+  const n = String(numero || '').trim().slice(0, 60);
+  const d = String(date || '').slice(0, 10);
+  if (n.length < 3) return { erreur: 'Le numéro de la quittance Campus Faso est obligatoire.' };
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || Number.isNaN(new Date(d).getTime())) return { erreur: 'La date de la quittance est obligatoire.' };
+  return { numero: n, date: d };
+}
+const texteQuittance = (q) => `Affecté de l'État — quittance Campus Faso n° ${q.numero} du ${q.date.split('-').reverse().join('/')}`;
+
+// Renvoie un message d'erreur si la quittance est déjà utilisée (autre étudiant, ou même étudiant cette année).
+async function quittanceExistante(etab, numero, etudiantId, annee) {
+  const a = await pool.query(
+    `SELECT etudiant_id::text AS k FROM finance_quittances WHERE etablissement_id = $1 AND LOWER(numero) = LOWER($2) LIMIT 1`, [etab, numero]);
+  if (a.rows.length) return 'Ce numéro de quittance a déjà été enregistré. Chaque quittance ne sert qu\'une fois.';
+  if (etudiantId) {
+    const b = await pool.query(
+      `SELECT 1 FROM finance_quittances WHERE etudiant_id = $1::text AND annee_academique = $2 LIMIT 1`, [String(etudiantId), annee]);
+    if (b.rows.length) return 'Une quittance a déjà été enregistrée pour cet étudiant cette année.';
+  }
+  return null;
+}
+
+// Marque l'étudiant « affecté », enregistre sa quittance de l'année et lève un éventuel blocage des notes.
+async function enregistrerAffecte(req, etudiantId, annee, type, q) {
+  const etab = req.etablissementId;
+  const ins = await pool.query(
+    `INSERT INTO finance_quittances (etablissement_id, etudiant_id, annee_academique, type, numero, date_quittance, cree_par)
+     VALUES ($1,$2::text,$3,$4,$5,$6::date,$7) RETURNING id`, [etab, String(etudiantId), annee, type, q.numero, q.date, qui(req)]);
+  const deja = await pool.query('SELECT 1 FROM finance_affectes WHERE etudiant_id = $1::text', [String(etudiantId)]);
+  let cree = false;
+  if (!deja.rows.length) {
+    await pool.query('INSERT INTO finance_affectes (etudiant_id, etablissement_id, cree_par) VALUES ($1::text,$2,$3)', [String(etudiantId), etab, qui(req)]);
+    cree = true;
+  }
+  await pool.query('DELETE FROM finance_blocages WHERE etudiant_id::text = $1', [String(etudiantId)]).catch(() => {});
+  return { quittanceId: ins.rows[0].id, affecteCree: cree };
+}
+
 const inscrireAvecPaiement = wrap('inscrireAvecPaiement', async (req, res) => {
   const e = (req.body && req.body.etudiant) || {};
   const p = (req.body && req.body.paiement) || {};
@@ -1328,9 +1371,20 @@ const inscrireAvecPaiement = wrap('inscrireAvecPaiement', async (req, res) => {
 
   const annee = /^\d{4}\D+\d{4}$/.test(String(p.annee || '')) ? String(p.annee) : await anneeCourante(req);
   const crit = { filiere_id: f.rows[0].id, domaine: f.rows[0].domaine, niveau: e.niveau };
-  const frais = await fraisInscription(req.etablissementId, annee, crit);
-  const fraisSco = await fraisParType(req.etablissementId, annee, crit, 'scolarite');
-  const montant = nombre(p.montant);
+  let frais = await fraisInscription(req.etablissementId, annee, crit);
+  let fraisSco = await fraisParType(req.etablissementId, annee, crit, 'scolarite');
+  // Affecté de l'État : ni frais d'inscription ni scolarité, mais une quittance Campus Faso est exigée.
+  const affecte = req.body && req.body.affecte === true;
+  let quittance = null;
+  if (affecte) {
+    if (!caps.includes('remises')) return res.status(403).json({ success: false, message: "Seul le Responsable Finance peut inscrire un affecté de l'État." });
+    const lue = lireQuittance((req.body.quittance || {}).numero, (req.body.quittance || {}).date);
+    if (lue.erreur) return res.status(400).json({ success: false, message: lue.erreur });
+    const dup = await quittanceExistante(req.etablissementId, lue.numero, null, annee);
+    if (dup) return res.status(409).json({ success: false, message: dup });
+    quittance = lue; frais = 0; fraisSco = 0;
+  }
+  const montant = affecte ? 0 : nombre(p.montant);
   const mode = p.mode || 'especes';
   if (!(montant >= 0)) return res.status(400).json({ success: false, message: 'Montant invalide.' });
   if (!MODES_MANUELS.includes(mode)) return res.status(400).json({ success: false, message: 'Mode de paiement invalide.' });
@@ -1385,13 +1439,29 @@ const inscrireAvecPaiement = wrap('inscrireAvecPaiement', async (req, res) => {
     }
     notifierPaiement({ id: etu.id, user_id: etu.userId }, montant).catch(() => {});
   }
+  if (affecte) {
+    try { await enregistrerAffecte(req, etu.id, annee, 'inscription', quittance); }
+    catch (err) {
+      console.error('[finances.inscrireAvecPaiement] affecté', err);
+      let retire = true;
+      try {
+        await pool.query('DELETE FROM parent_etudiants WHERE etudiant_id = $1', [etu.id]).catch(() => {});
+        await pool.query('DELETE FROM etudiants WHERE id = $1', [etu.id]);
+        await pool.query('DELETE FROM users WHERE id = $1', [etu.userId]);
+      } catch (e2) { retire = false; }
+      return res.status(500).json({ success: false,
+        message: retire ? "La quittance n'a pas pu être enregistrée : l'inscription a été annulée. Réessayez."
+          : `Le compte ${cree.body.matricule} a été créé mais la quittance n'a pas été enregistrée : refaites-la depuis la réinscription.` });
+    }
+  }
   await noterInscription(req, { etudiant_id: etu.id, annee, type: 'nouvelle', filiere_nom: nomFiliere, niveau: e.niveau,
-    frais_inscription: frais, frais_scolarite: fraisSco, montant_verse: montant, mode, versement_id: versement ? versement.id : null,
-    derogation: derogation && montant < frais, motif: p.motif_derogation, observation: p.note, statut: montant > 0 ? 'payee' : 'en_attente' });
+    frais_inscription: frais, frais_scolarite: fraisSco, montant_verse: montant, mode: affecte ? null : mode, versement_id: versement ? versement.id : null,
+    derogation: derogation && montant < frais, motif: p.motif_derogation,
+    observation: affecte ? texteQuittance(quittance) : p.note, statut: (montant > 0 || affecte) ? 'payee' : 'en_attente' });
 
   res.status(201).json({ success: true, matricule: cree.body.matricule, etudiant: etu, frais_inscription: frais,
     derogation: derogation && montant < frais, versement_id: versement ? versement.id : null,
-    numero_recu: versement ? versement.numero_recu : null, montant_paye: montant,
+    affecte, numero_recu: versement ? versement.numero_recu : null, montant_paye: montant,
     notifications: cree.body.notifications || null });
 });
 
@@ -1461,6 +1531,7 @@ const getInscriptions = wrap('getInscriptions', async (req, res) => {
   try {
     liste = (await pool.query(
       `SELECT i.id, i.type, i.filiere_nom, i.niveau, i.montant_verse, i.mode, i.statut, i.derogation, i.created_at,
+              (SELECT q.numero FROM finance_quittances q WHERE q.etudiant_id = i.etudiant_id AND q.annee_academique = i.annee_academique LIMIT 1) AS quittance,
               e.id AS etudiant_id, e.nom, e.prenoms, e.matricule
        FROM finance_inscriptions i JOIN etudiants e ON e.id::text = i.etudiant_id WHERE ${w} ORDER BY i.created_at DESC LIMIT 300`, p)).rows;
   } catch (e) { console.error('[finances.getInscriptions]', e.message); }
@@ -1486,7 +1557,8 @@ const getReinscriptionsFinance = wrap('getReinscriptionsFinance', async (req, re
   const r = await pool.query(
     `SELECT r.id, r.statut, r.niveau_precedent, r.niveau_cible, r.decision_precedente, r.montant, r.reference_recu,
             r.demandee_at, r.validee_at, e.id AS etudiant_id, e.matricule, e.nom, e.prenoms, f.nom AS filiere_nom,
-            (SELECT fr.montant FROM frais_reinscription fr WHERE fr.etablissement_id = e.etablissement_id AND fr.niveau = r.niveau_cible) AS montant_prevu
+            (SELECT fr.montant FROM frais_reinscription fr WHERE fr.etablissement_id = e.etablissement_id AND fr.niveau = r.niveau_cible) AS montant_prevu,
+            EXISTS (SELECT 1 FROM finance_affectes a WHERE a.etudiant_id = e.id::text) AS affecte
      FROM reinscriptions r JOIN etudiants e ON e.id = r.etudiant_id LEFT JOIN filieres f ON f.id = r.filiere_id
      WHERE ${w} ORDER BY r.demandee_at NULLS LAST, e.nom, e.prenoms LIMIT 300`, p);
   res.json({ success: true, annee: lib, compteurs,
@@ -1494,9 +1566,45 @@ const getReinscriptionsFinance = wrap('getReinscriptionsFinance', async (req, re
       montant_prevu: x.montant_prevu === null ? null : Number(x.montant_prevu) })) });
 });
 
+// Réinscription d'un affecté de l'État : 0 FCFA, quittance Campus Faso (numéro + date) obligatoire chaque année.
+async function validerReinscriptionAffecte(req, res) {
+  const p = req.body || {};
+  const caps = req.capacites || [];
+  const q = lireQuittance(p.quittance_numero, p.quittance_date);
+  if (q.erreur) return res.status(400).json({ success: false, message: q.erreur });
+  const s = await pool.query(
+    `SELECT r.*, e.user_id, e.nom, e.prenoms, e.filiere_nom AS filiere_nom_e
+     FROM reinscriptions r JOIN etudiants e ON e.id = r.etudiant_id WHERE r.id = $1 AND e.etablissement_id = $2`,
+    [req.params.id, req.etablissementId]);
+  const r = s.rows[0];
+  if (!r) return res.status(404).json({ success: false, message: 'Réinscription introuvable.' });
+  if (r.statut === 'validee') return res.status(409).json({ success: false, message: 'Réinscription déjà validée.' });
+  const flag = await pool.query('SELECT 1 FROM finance_affectes WHERE etudiant_id = $1::text', [String(r.etudiant_id)]);
+  if (!flag.rows.length && !caps.includes('remises')) {
+    return res.status(403).json({ success: false, message: "Seul le Responsable Finance peut déclarer un étudiant affecté de l'État." });
+  }
+  const annee = /^\d{4}\D+\d{4}$/.test(String(p.annee || '')) ? String(p.annee) : await anneeCourante(req);
+  const dup = await quittanceExistante(req.etablissementId, q.numero, r.etudiant_id, annee);
+  if (dup) return res.status(409).json({ success: false, message: dup });
+
+  const enr = await enregistrerAffecte(req, r.etudiant_id, annee, 'reinscription', q);
+  const v = await appeler(require('./reinscriptions.controller').valider, req,
+    { params: { id: req.params.id }, body: { reference_recu: `QUITTANCE-${q.numero}`, montant: 0 } });
+  if (v.status >= 400 || !v.body || v.body.success === false) {
+    await pool.query('DELETE FROM finance_quittances WHERE id = $1', [enr.quittanceId]).catch(() => {});
+    if (enr.affecteCree) await pool.query('DELETE FROM finance_affectes WHERE etudiant_id = $1::text', [String(r.etudiant_id)]).catch(() => {});
+    return res.status(v.status >= 400 ? v.status : 500).json(v.body || { success: false, message: 'Validation impossible.' });
+  }
+  await noterInscription(req, { etudiant_id: r.etudiant_id, annee, type: 'reinscription', filiere_nom: r.filiere_nom_e, niveau: r.niveau_cible,
+    frais_inscription: 0, frais_scolarite: 0, montant_verse: 0, mode: null, versement_id: null,
+    observation: [texteQuittance(q), p.note ? String(p.note).trim() : null].filter(Boolean).join(' — '), statut: 'payee' });
+  res.status(201).json({ success: true, message: v.body.message || 'Réinscription validée.', numero_recu: null, montant_paye: 0, quittance: q.numero });
+}
+
 const validerReinscriptionFinance = wrap('validerReinscriptionFinance', async (req, res) => {
   const p = req.body || {};
   const caps = req.capacites || [];
+  if (p.affecte === true) return validerReinscriptionAffecte(req, res);
   const montant = nombre(p.montant);
   const mode = p.mode || 'especes';
   if (!(montant >= 0)) return res.status(400).json({ success: false, message: 'Montant invalide.' });
@@ -1511,6 +1619,9 @@ const validerReinscriptionFinance = wrap('validerReinscriptionFinance', async (r
   const r = s.rows[0];
   if (!r) return res.status(404).json({ success: false, message: 'Réinscription introuvable.' });
   if (r.statut === 'validee') return res.status(409).json({ success: false, message: 'Réinscription déjà validée.' });
+  const flagAff = await pool.query('SELECT 1 FROM finance_affectes WHERE etudiant_id = $1::text', [String(r.etudiant_id)]);
+  if (flagAff.rows.length) return res.status(409).json({ success: false, code: 'AFFECTE',
+    message: "Cet étudiant est affecté de l'État : enregistrez sa nouvelle quittance Campus Faso." });
   const fr = await pool.query('SELECT montant FROM frais_reinscription WHERE etablissement_id = $1 AND niveau = $2', [req.etablissementId, r.niveau_cible]);
   const prevu = fr.rows[0] ? nombre(fr.rows[0].montant) : 0;
   const derogation = p.derogation === true;
@@ -1548,6 +1659,68 @@ const validerReinscriptionFinance = wrap('validerReinscriptionFinance', async (r
     frais_inscription: prevu, frais_scolarite: 0, montant_verse: montant, mode, versement_id: versement ? versement.id : null,
     derogation: derogation && montant < prevu, motif: p.motif_derogation, observation: p.note, statut: 'payee' });
   res.status(201).json({ success: true, message: v.body.message || 'Réinscription validée.', numero_recu: versement ? reference : null, montant_paye: montant });
+});
+
+// Étudiants sans réinscription préparée pour l'année en cours (recherche) + niveaux proposables.
+const getHorsListeReinscription = wrap('getHorsListeReinscription', async (req, res) => {
+  const etab = req.etablissementId;
+  const a = await pool.query("SELECT libelle FROM annees_academiques WHERE statut = 'en_cours' AND etablissement_id = $1 LIMIT 1", [etab]);
+  const lib = a.rows[0] && a.rows[0].libelle;
+  const niv = new Set(['Licence 1', 'Licence 2', 'Licence 3', 'Master 1', 'Master 2']);
+  const n1 = await pool.query('SELECT niveau FROM frais_reinscription WHERE etablissement_id = $1', [etab]);
+  const n2 = await pool.query("SELECT DISTINCT niveau FROM etudiants WHERE etablissement_id = $1 AND COALESCE(niveau, '') <> ''", [etab]);
+  [...n1.rows, ...n2.rows].forEach((x) => { if (x.niveau) niv.add(String(x.niveau)); });
+  const niveaux = [...niv].sort();
+  const q = String(req.query.q || '').trim().toLowerCase();
+  if (!lib || q.length < 2) return res.json({ success: true, annee: lib || null, niveaux, liste: [] });
+  const r = await pool.query(
+    `SELECT e.id, e.matricule, e.nom, e.prenoms, e.niveau, e.filiere_nom,
+            EXISTS (SELECT 1 FROM finance_affectes a WHERE a.etudiant_id = e.id::text) AS affecte
+     FROM etudiants e
+     WHERE e.etablissement_id = $1
+       AND LOWER(COALESCE(e.nom, '') || ' ' || COALESCE(e.prenoms, '') || ' ' || COALESCE(e.matricule, '')) LIKE $2
+       AND NOT EXISTS (SELECT 1 FROM reinscriptions r WHERE r.etudiant_id = e.id AND r.annee_academique = $3)
+     ORDER BY e.nom, e.prenoms LIMIT 30`, [etab, `%${q}%`, lib]);
+  res.json({ success: true, annee: lib, niveaux, liste: r.rows });
+});
+
+// Crée la réinscription « à faire » d'un étudiant absent de la liste préparée, puis la renvoie comme une ligne de la liste.
+const creerReinscriptionHorsListe = wrap('creerReinscriptionHorsListe', async (req, res) => {
+  const etab = req.etablissementId;
+  const a = await pool.query("SELECT libelle FROM annees_academiques WHERE statut = 'en_cours' AND etablissement_id = $1 LIMIT 1", [etab]);
+  const lib = a.rows[0] && a.rows[0].libelle;
+  if (!lib) return res.status(400).json({ success: false, message: 'Aucune année académique en cours.' });
+  const niveau = String((req.body || {}).niveau_cible || '').trim().slice(0, 60);
+  if (!niveau) return res.status(400).json({ success: false, message: 'Choisis le niveau de destination.' });
+  const etu = await trouverEtudiant(etab, (req.body || {}).etudiant_id);
+  if (!etu) return res.status(404).json({ success: false, message: 'Étudiant introuvable.' });
+  const deja = await pool.query('SELECT statut FROM reinscriptions WHERE etudiant_id = $1 AND annee_academique = $2', [etu.id, lib]);
+  if (deja.rows.length) {
+    return res.status(409).json({ success: false,
+      message: deja.rows[0].statut === 'validee' ? 'Cet étudiant est déjà réinscrit pour cette année.' : 'Cet étudiant a déjà une réinscription en attente : cherche-le dans la liste.' });
+  }
+  // Colonnes obligatoires inconnues de ce formulaire : on le dit clairement plutôt que d'échouer en silence.
+  const fournis = new Set(['id', 'etudiant_id', 'annee_academique', 'statut', 'niveau_precedent', 'niveau_cible', 'filiere_id']);
+  const req2 = await pool.query(
+    "SELECT column_name FROM information_schema.columns WHERE table_name = 'reinscriptions' AND is_nullable = 'NO' AND column_default IS NULL");
+  const manquants = req2.rows.map((x) => x.column_name).filter((c) => !fournis.has(c));
+  if (manquants.length) {
+    return res.status(500).json({ success: false, message: `La table des réinscriptions exige aussi : ${manquants.join(', ')}. Préviens le développeur.` });
+  }
+  const ins = await pool.query(
+    `INSERT INTO reinscriptions (etudiant_id, annee_academique, statut, niveau_precedent, niveau_cible, filiere_id)
+     VALUES ($1,$2,'a_faire',$3,$4,$5) RETURNING id`,
+    [etu.id, lib, etu.niveau || null, niveau, etu.filiere_id || null]);
+  const out = await pool.query(
+    `SELECT r.id, r.statut, r.niveau_precedent, r.niveau_cible, r.decision_precedente, r.montant, r.reference_recu,
+            r.demandee_at, r.validee_at, e.id AS etudiant_id, e.matricule, e.nom, e.prenoms, f.nom AS filiere_nom,
+            (SELECT fr.montant FROM frais_reinscription fr WHERE fr.etablissement_id = e.etablissement_id AND fr.niveau = r.niveau_cible) AS montant_prevu,
+            EXISTS (SELECT 1 FROM finance_affectes a WHERE a.etudiant_id = e.id::text) AS affecte
+     FROM reinscriptions r JOIN etudiants e ON e.id = r.etudiant_id LEFT JOIN filieres f ON f.id = r.filiere_id
+     WHERE r.id = $1`, [ins.rows[0].id]);
+  const x = out.rows[0];
+  res.status(201).json({ success: true, message: 'Réinscription créée.',
+    reinscription: { ...x, montant: x.montant === null ? null : Number(x.montant), montant_prevu: x.montant_prevu === null ? null : Number(x.montant_prevu) } });
 });
 
 const refuserReinscriptionFinance = wrap('refuserReinscriptionFinance', async (req, res) => {
@@ -1654,6 +1827,7 @@ async function executerAutomatisation(etab, { forcer = false } = {}) {
 
 module.exports = {
   getInscriptionsResume, getInscriptions, getReinscriptionsFinance, validerReinscriptionFinance, refuserReinscriptionFinance,
+  getHorsListeReinscription, creerReinscriptionHorsListe,
   getOptionsInscription, getFraisInscription, inscrireAvecPaiement,
   getDroits, getCaisseJour, cloturerCaisse, getClotures, getVersements,
   getGrilles, creerGrille, modifierGrille, supprimerGrille, dupliquerAnnee, getFraisReinscription, enregistrerFraisReinscription, getRelancesResume,

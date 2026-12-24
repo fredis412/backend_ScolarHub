@@ -31,6 +31,8 @@ router.post('/inscription', ...exiger('inscrire'), c.inscrireAvecPaiement);
 router.get('/inscriptions/resume', ...exiger('inscrire'), c.getInscriptionsResume);
 router.get('/inscriptions', ...exiger('inscrire'), c.getInscriptions);
 router.get('/reinscriptions', ...exiger('inscrire'), c.getReinscriptionsFinance);
+router.get('/reinscriptions/hors-liste', ...exiger('inscrire'), c.getHorsListeReinscription);
+router.post('/reinscriptions/hors-liste', ...exiger('inscrire'), c.creerReinscriptionHorsListe);
 router.post('/reinscriptions/:id/valider', ...exiger('inscrire'), c.validerReinscriptionFinance);
 router.post('/reinscriptions/:id/refuser', ...exiger('inscrire'), c.refuserReinscriptionFinance);
 

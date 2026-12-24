@@ -63,6 +63,7 @@ router.post('/parametres/reinitialiser', ...exiger('grille'), c.reinitialiserPar
 router.get('/parametres/historique', ...exiger('grille', 'grille_lecture'), c.getHistoriqueParametres);
 router.post('/parametres/blocage-auto', ...exiger('blocage'), c.appliquerBlocageAuto);
 router.get('/personnel', ...exiger('personnel'), pe.getPersonnel);
+router.post('/personnel/importer', ...exiger('personnel'), pe.importerComptes);
 router.post('/personnel', ...exiger('personnel'), pe.creerEmploye);
 router.put('/personnel/:id', ...exiger('personnel'), pe.modifierEmploye);
 router.delete('/personnel/:id', ...exiger('personnel'), pe.supprimerEmploye);

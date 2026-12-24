@@ -51,6 +51,54 @@ function nettoyer(b) {
   };
 }
 
+
+// ── Comptes existants (administrateurs et professeurs) → personnel ──────────
+const LIBELLES_ROLES = {
+  super_admin: ['Super administrateur', 'Direction'], resp_finance: ['Responsable Finance', 'Finance'], responsable_finance: ['Responsable Finance', 'Finance'],
+  finance: ['Responsable Finance', 'Finance'], caissier: ['Caissier', 'Finance'], caisse: ['Caissier', 'Finance'], comptable: ['Comptable', 'Finance'],
+  comptabilite: ['Comptable', 'Finance'], scolarite: ['Responsable scolarité', 'Scolarité'], examens: ['Responsable examens', 'Examens'],
+  secretariat: ['Secrétariat', 'Administration'], communication: ['Responsable communication', 'Communication'], cycle: ['Responsable de cycle', 'Pédagogie'],
+  cantiniere: ['Cantinière', 'Cantine'], pedagogique: ['Responsable pédagogique', 'Pédagogie'], responsable_pedagogique: ['Responsable pédagogique', 'Pédagogie'],
+};
+function libelleRole(sub) {
+  const k = String(sub || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (LIBELLES_ROLES[k]) return LIBELLES_ROLES[k];
+  if (!k) return ['Administrateur', 'Administration'];
+  const t = k.replace(/_/g, ' ');
+  return [t.charAt(0).toUpperCase() + t.slice(1), 'Administration'];
+}
+async function comptesAImporter(etab) {
+  const r = await pool.query(
+    `SELECT u.id::text AS uid, u.nom, u.prenoms, u.email, u.tel, u.role, u.admin_sub_role, u.domaine
+     FROM users u
+     WHERE u.etablissement_id = $1 AND u.role IN ('admin', 'professeur') AND COALESCE(u.statut, 'actif') = 'actif'
+       AND NOT EXISTS (SELECT 1 FROM finance_personnel p WHERE p.etablissement_id = $1 AND p.user_id = u.id::text)
+     ORDER BY u.role, u.nom`, [etab]);
+  return r.rows;
+}
+const importerComptes = wrap('importerComptes', async (req, res) => {
+  const etab = req.etablissementId;
+  let comptes;
+  try { comptes = await comptesAImporter(etab); }
+  catch (e) { return res.status(500).json({ success: false, message: "Impossible de lire les comptes (la colonne user_id existe-t-elle ? SQL à exécuter dans Supabase)." }); }
+  const m = await pool.query(
+    `SELECT COALESCE(MAX(NULLIF(regexp_replace(matricule, '\\D', '', 'g'), '')::int), 0) AS n FROM finance_personnel WHERE etablissement_id = $1`, [etab]);
+  let n = Number(m.rows[0].n) || 0;
+  let crees = 0;
+  for (const u of comptes) {
+    n += 1;
+    const prof = u.role === 'professeur';
+    const [poste, service] = prof ? ['Professeur', u.domaine || 'Pédagogie'] : libelleRole(u.admin_sub_role);
+    await pool.query(
+      `INSERT INTO finance_personnel (etablissement_id, matricule, nom, prenoms, categorie, poste, service, telephone, email, mode_paiement, salaire, statut, created_by, user_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,0,'actif',$11,$12)`,
+      [etab, `EMP-${String(n).padStart(3, '0')}`, String(u.nom || '').trim() || '—', String(u.prenoms || '').trim(),
+        prof ? 'professeur' : 'administration', poste, service, String(u.tel || ''), String(u.email || ''), prof ? 'horaire' : 'mensuel', qui(req), u.uid]);
+    crees += 1;
+  }
+  res.json({ success: true, importes: crees });
+});
+
 const getPersonnel = wrap('getPersonnel', async (req, res) => {
   const etab = req.etablissementId;
   const mois = moisValide(req.query.mois) ? req.query.mois : moisCourant();
@@ -58,6 +106,7 @@ const getPersonnel = wrap('getPersonnel', async (req, res) => {
     pool.query('SELECT * FROM finance_personnel WHERE etablissement_id = $1 ORDER BY nom, prenoms', [etab]),
     pool.query(`SELECT s.*, p.salaire AS taux FROM finance_salaires s JOIN finance_personnel p ON p.id = s.personnel_id
                 WHERE s.etablissement_id = $1 AND s.mois = $2`, [etab, mois])]);
+  const aImporter = await comptesAImporter(etab).then((l) => l.length).catch(() => 0);
   const employes = emp.rows.map(employe);
   const actifs = employes.filter((e) => e.statut === 'actif');
   const lignes = sal.rows.map(ligne);
@@ -73,6 +122,7 @@ const getPersonnel = wrap('getPersonnel', async (req, res) => {
       primes_mois: lignes.reduce((s, l) => s + l.primes, 0),
       nb_calcules: lignes.filter((l) => l.statut === 'calcule').length,
       nb_payes: lignes.filter((l) => l.statut === 'paye').length,
+      a_importer: aImporter,
     },
   });
 });
@@ -188,4 +238,4 @@ const verserSalaires = wrap('verserSalaires', async (req, res) => {
   res.json({ success: true, verses: r.rows.length, total });
 });
 
-module.exports = { getPersonnel, creerEmploye, modifierEmploye, supprimerEmploye, getSalairesEmploye, getSalairesMois, enregistrerSalaires, verserSalaires };
+module.exports = { importerComptes, getPersonnel, creerEmploye, modifierEmploye, supprimerEmploye, getSalairesEmploye, getSalairesMois, enregistrerSalaires, verserSalaires };

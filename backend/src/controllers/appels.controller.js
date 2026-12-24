@@ -189,27 +189,27 @@ const getAppelDetail = async (req, res) => {
 };
 
 // PUT /api/appels/:id - Modifier un appel
+// (Pas de transaction BEGIN/COMMIT : la connexion passe par Supabase execute_sql, qui ne
+//  les supporte pas. Une seule requête UPDATE est de toute façon « tout ou rien ».)
 const updateAppel = async (req, res) => {
-    const client = await pool.connect();
     try {
         const { id } = req.params;
         const { presences } = req.body;
         const professeur_id = req.user.id;
 
-        const appelResult = await client.query('SELECT professeur_id, filiere_id FROM appels WHERE id = $1', [id]);
+        const appelResult = await pool.query('SELECT professeur_id, filiere_id FROM appels WHERE id = $1', [id]);
         if (appelResult.rows.length === 0 || !(await filiereDeMonEtab(appelResult.rows[0].filiere_id, req.etablissementId))) return res.status(404).json({ success: false, message: 'Appel non trouvé.' });
         if (appelResult.rows[0].professeur_id !== professeur_id && req.user.role !== 'admin') {
             return res.status(403).json({ success: false, message: 'Accès refusé.' });
         }
 
-        if (presences && presences.length > 0) {
-            await client.query('BEGIN');
+        if (Array.isArray(presences) && presences.length > 0) {
             const vus = new Map();
             for (const p of presences) if (p && p.matricule) vus.set(String(p.matricule), p.statut || 'present');
             if (vus.size > 0) {
                 // Heure d'arrivée : posée quand la fiche passe à « retard » (conservée si déjà retard,
                 // effacée pour tout autre statut). Une seule requête pour toute la classe.
-                await client.query(`
+                await pool.query(`
                     UPDATE appel_presences ap SET
                         arrivee_at = CASE WHEN x.statut = 'retard'
                             THEN COALESCE(CASE WHEN ap.statut = 'retard' THEN ap.arrivee_at END, CURRENT_TIMESTAMP)
@@ -219,15 +219,11 @@ const updateAppel = async (req, res) => {
                     WHERE ap.appel_id = $1 AND ap.matricule = x.matricule
                 `, [id, [...vus.keys()], [...vus.values()]]);
             }
-            await client.query('COMMIT');
         }
         res.json({ success: true, message: 'Appel mis à jour avec succès.' });
     } catch (error) {
-        await client.query('ROLLBACK');
         console.error('[updateAppel]', error);
-        res.status(500).json({ success: false, message: 'Erreur lors de la mise à jour de l\'appel.' });
-    } finally {
-        client.release();
+        if (!res.headersSent) res.status(500).json({ success: false, message: 'Erreur lors de la mise à jour de l\'appel.' });
     }
 };
 

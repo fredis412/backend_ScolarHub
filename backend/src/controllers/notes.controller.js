@@ -293,13 +293,13 @@ const createGradeSession = async (req, res) => {
                         valeurFinale = Math.min(20, Math.round((valeurFinale + totalBonus) * 100) / 100);
                         avecBonus.push(e_id);
                     }
-                    ids.push(e_id); vals.push(valeurFinale); mentions.push(note.mention || null);
+                    ids.push(e_id); vals.push(valeurFinale); mentions.push(note.mention || '');
                 }
                 if (ids.length > 0) {
                     // Une seule requête pour enregistrer toutes les notes.
                     await pool.query(
                         `INSERT INTO notes (etudiant_id, module_id, session_id, valeur, mention)
-                         SELECT x.etudiant_id, $1, $2, x.valeur, x.mention
+                         SELECT x.etudiant_id, $1, $2, x.valeur, NULLIF(x.mention, '')
                          FROM unnest($3::int[], $4::numeric[], $5::text[]) AS x(etudiant_id, valeur, mention)`,
                         [module_id, session_id, ids, vals, mentions]
                     );
@@ -530,12 +530,12 @@ const updateGradeSession = async (req, res) => {
                 for (const note of valides) {
                     const e_id = idParMatricule.get(String(note.matricule));
                     if (!e_id) continue;
-                    ids.push(e_id); vals.push(normaliserNote(note.valeur)); mentions.push(note.mention || null);
+                    ids.push(e_id); vals.push(normaliserNote(note.valeur)); mentions.push(note.mention || '');
                 }
                 if (ids.length > 0) {
                     // Mise à jour des notes déjà présentes (une requête)…
                     await pool.query(
-                        `UPDATE notes n SET valeur = x.valeur, mention = x.mention
+                        `UPDATE notes n SET valeur = x.valeur, mention = NULLIF(x.mention, '')
                          FROM unnest($2::int[], $3::numeric[], $4::text[]) AS x(etudiant_id, valeur, mention)
                          WHERE n.session_id = $1 AND n.etudiant_id = x.etudiant_id`,
                         [session_id, ids, vals, mentions]
@@ -543,7 +543,7 @@ const updateGradeSession = async (req, res) => {
                     // …puis ajout de celles qui n'existaient pas (une requête).
                     await pool.query(
                         `INSERT INTO notes (etudiant_id, module_id, session_id, valeur, mention)
-                         SELECT x.etudiant_id, $2, $1, x.valeur, x.mention
+                         SELECT x.etudiant_id, $2, $1, x.valeur, NULLIF(x.mention, '')
                          FROM unnest($3::int[], $4::numeric[], $5::text[]) AS x(etudiant_id, valeur, mention)
                          WHERE NOT EXISTS (SELECT 1 FROM notes n WHERE n.session_id = $1 AND n.etudiant_id = x.etudiant_id)`,
                         [session_id, session.module_id, ids, vals, mentions]

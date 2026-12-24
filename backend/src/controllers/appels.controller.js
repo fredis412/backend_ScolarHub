@@ -68,7 +68,7 @@ const createAppel = async (req, res) => {
                     // Une seule requête pour enregistrer toutes les présences.
                     await pool.query(
                         `INSERT INTO appel_presences (appel_id, etudiant_id, matricule, nom, prenoms, statut, arrivee_at)
-                         SELECT $1, x.etudiant_id, x.matricule, x.nom, x.prenoms, x.statut,
+                         SELECT $1, x.etudiant_id, x.matricule, NULLIF(x.nom, ''), NULLIF(x.prenoms, ''), x.statut,
                                 CASE WHEN x.statut = 'retard' THEN CURRENT_TIMESTAMP END
                          FROM unnest($2::int[], $3::text[], $4::text[], $5::text[], $6::text[])
                               AS x(etudiant_id, matricule, nom, prenoms, statut)`,
@@ -76,8 +76,8 @@ const createAppel = async (req, res) => {
                             appel_id,
                             lignes.map(l => l.e.id),
                             lignes.map(l => l.e.matricule),
-                            lignes.map(l => l.e.nom),
-                            lignes.map(l => l.e.prenoms),
+                            lignes.map(l => l.e.nom || ''),
+                            lignes.map(l => l.e.prenoms || ''),
                             lignes.map(l => l.statut),
                         ]
                     );

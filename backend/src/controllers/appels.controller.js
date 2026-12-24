@@ -44,56 +44,83 @@ const createAppel = async (req, res) => {
 
         const appel_id = appelResult.rows[0].id;
 
-        if (presences && presences.length > 0) {
+        const aEnvoyer = [];
+        if (Array.isArray(presences) && presences.length > 0) {
+            // Une seule requête pour retrouver tous les étudiants (au lieu d'une par étudiant).
+            const statutParMatricule = new Map();
             for (const p of presences) {
-                if (!p.matricule) continue;
-                const pe = [p.matricule];
+                if (p && p.matricule) statutParMatricule.set(String(p.matricule), p.statut || 'present');
+            }
+            const matricules = [...statutParMatricule.keys()];
+            if (matricules.length > 0) {
+                const pe = [matricules];
                 let filtreEtu = '';
                 if (req.etablissementId) {
                     pe.push(req.etablissementId);
                     filtreEtu = ` AND etablissement_id = $${pe.length}`;
                 }
-                const etudiantResult = await pool.query(
-                    `SELECT id, user_id, nom, prenoms, tel_parent FROM etudiants WHERE matricule = $1${filtreEtu}`,
+                const etus = await pool.query(
+                    `SELECT id, user_id, matricule, nom, prenoms, tel_parent FROM etudiants WHERE matricule = ANY($1::text[])${filtreEtu}`,
                     pe
                 );
-                const etudiant = etudiantResult.rows[0];
-                if (!etudiant) continue;
-                
-                const statut = p.statut || 'present';
-                await pool.query(`
-                    INSERT INTO appel_presences (appel_id, etudiant_id, matricule, nom, prenoms, statut, arrivee_at)
-                    VALUES ($1, $2, $3, $4, $5, $6::text, CASE WHEN $6::text = 'retard' THEN CURRENT_TIMESTAMP END)
-                `, [appel_id, etudiant.id, p.matricule, etudiant.nom, etudiant.prenoms, statut]);
-
-                if (statut === 'absent') {
-                    if (etudiant.user_id) {
-                        await envoyerNotificationAuto(
-                            etudiant.user_id,
-                            'Absence enregistrée',
-                            `Vous avez été marqué(e) absent(e) au cours de ${module_nom} (${filiere_nom || ''}).`
-                        );
-                    }
-                    // 🔔 Notification push OneSignal à l'étudiant absent
-                    if (p.matricule) {
-                        envoyerNotification({
-                            titre: '⚠️ Absence enregistrée',
-                            message: `Vous avez été marqué(e) absent(e) au cours de ${module_nom}${filiere_nom ? ' (' + filiere_nom + ')' : ''}.`,
-                            destinataires: p.matricule,
-                            donnees: { type: 'absence', appel_id, module_nom },
-                        }).catch(e => console.warn('[OneSignal] Erreur notif absence:', e.message));
-                    }
-                    if (etudiant.tel_parent) {
-                        await envoyerSMS(
-                            etudiant.tel_parent,
-                            `ScolarHub : ${etudiant.prenoms} ${etudiant.nom} a ete marque(e) absent(e) au cours de ${module_nom} aujourd'hui.`
-                        );
-                    }
+                const lignes = etus.rows.map(e => ({ e, statut: statutParMatricule.get(String(e.matricule)) || 'present' }));
+                if (lignes.length > 0) {
+                    // Une seule requête pour enregistrer toutes les présences.
+                    await pool.query(
+                        `INSERT INTO appel_presences (appel_id, etudiant_id, matricule, nom, prenoms, statut, arrivee_at)
+                         SELECT $1, x.etudiant_id, x.matricule, x.nom, x.prenoms, x.statut,
+                                CASE WHEN x.statut = 'retard' THEN CURRENT_TIMESTAMP END
+                         FROM unnest($2::int[], $3::text[], $4::text[], $5::text[], $6::text[])
+                              AS x(etudiant_id, matricule, nom, prenoms, statut)`,
+                        [
+                            appel_id,
+                            lignes.map(l => l.e.id),
+                            lignes.map(l => l.e.matricule),
+                            lignes.map(l => l.e.nom),
+                            lignes.map(l => l.e.prenoms),
+                            lignes.map(l => l.statut),
+                        ]
+                    );
+                    for (const l of lignes) if (l.statut === 'absent') aEnvoyer.push(l.e);
                 }
             }
         }
 
+        // On répond tout de suite au professeur ; les notifications et SMS aux absents
+        // partent ensuite en arrière-plan (ils ne doivent jamais ralentir l'enregistrement).
         res.status(201).json({ success: true, message: 'Appel enregistré avec succès.', appel_id });
+
+        if (aEnvoyer.length > 0) {
+            (async () => {
+                for (const etudiant of aEnvoyer) {
+                    try {
+                        if (etudiant.user_id) {
+                            await envoyerNotificationAuto(
+                                etudiant.user_id,
+                                'Absence enregistrée',
+                                `Vous avez été marqué(e) absent(e) au cours de ${module_nom} (${filiere_nom || ''}).`
+                            );
+                        }
+                        // 🔔 Notification push OneSignal à l'étudiant absent
+                        envoyerNotification({
+                            titre: '⚠️ Absence enregistrée',
+                            message: `Vous avez été marqué(e) absent(e) au cours de ${module_nom}${filiere_nom ? ' (' + filiere_nom + ')' : ''}.`,
+                            destinataires: etudiant.matricule,
+                            donnees: { type: 'absence', appel_id, module_nom },
+                        }).catch(e => console.warn('[OneSignal] Erreur notif absence:', e.message));
+                        if (etudiant.tel_parent) {
+                            await envoyerSMS(
+                                etudiant.tel_parent,
+                                `ScolarHub : ${etudiant.prenoms} ${etudiant.nom} a ete marque(e) absent(e) au cours de ${module_nom} aujourd'hui.`
+                            );
+                        }
+                    } catch (e) {
+                        console.warn('[createAppel] notification absent', e.message);
+                    }
+                }
+            })();
+        }
+        return;
     } catch (error) {
         console.error('[createAppel]', error);
         res.status(500).json({ success: false, message: 'Erreur lors de l\'enregistrement de l\'appel.' });
@@ -177,19 +204,20 @@ const updateAppel = async (req, res) => {
 
         if (presences && presences.length > 0) {
             await client.query('BEGIN');
-            for (const p of presences) {
-                if (!p.matricule) continue;
-                const statut = p.statut || 'present';
-                // Heure d'arrivée : posée au moment où la fiche passe à « retard »
-                // (conservée si déjà retard, effacée pour tout autre statut).
+            const vus = new Map();
+            for (const p of presences) if (p && p.matricule) vus.set(String(p.matricule), p.statut || 'present');
+            if (vus.size > 0) {
+                // Heure d'arrivée : posée quand la fiche passe à « retard » (conservée si déjà retard,
+                // effacée pour tout autre statut). Une seule requête pour toute la classe.
                 await client.query(`
-                    UPDATE appel_presences SET
-                        arrivee_at = CASE WHEN $1::text = 'retard'
-                            THEN COALESCE(CASE WHEN statut = 'retard' THEN arrivee_at END, CURRENT_TIMESTAMP)
+                    UPDATE appel_presences ap SET
+                        arrivee_at = CASE WHEN x.statut = 'retard'
+                            THEN COALESCE(CASE WHEN ap.statut = 'retard' THEN ap.arrivee_at END, CURRENT_TIMESTAMP)
                             ELSE NULL END,
-                        statut = $1::text
-                    WHERE appel_id = $2 AND matricule = $3
-                `, [statut, id, p.matricule]);
+                        statut = x.statut
+                    FROM unnest($2::text[], $3::text[]) AS x(matricule, statut)
+                    WHERE ap.appel_id = $1 AND ap.matricule = x.matricule
+                `, [id, [...vus.keys()], [...vus.values()]]);
             }
             await client.query('COMMIT');
         }

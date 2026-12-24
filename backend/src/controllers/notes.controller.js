@@ -254,43 +254,63 @@ const createGradeSession = async (req, res) => {
         const skippedStudents = [];
 
         if (notes && notes.length > 0) {
+            const valides = [];
             for (const note of notes) {
                 if (!note.matricule || note.valeur === undefined || note.valeur === null) {
                     skippedStudents.push({ matricule: note.matricule || 'inconnu', reason: 'matricule ou valeur manquant' });
                     continue;
                 }
-                const pEtu = [note.matricule];
-                const etudiantResult = await pool.query(`SELECT id FROM etudiants e WHERE e.matricule = $1${etabEtu(pEtu, req.etablissementId)}`, pEtu);
-                if (etudiantResult.rows.length > 0) {
-                    const e_id = etudiantResult.rows[0].id;
+                valides.push(note);
+            }
+            if (valides.length > 0) {
+                // Une seule requête pour retrouver tous les étudiants.
+                const pEtu = [valides.map(n => String(n.matricule))];
+                const etus = await pool.query(`SELECT e.id, e.matricule FROM etudiants e WHERE e.matricule = ANY($1::text[])${etabEtu(pEtu, req.etablissementId)}`, pEtu);
+                const idParMatricule = new Map(etus.rows.map(r => [String(r.matricule), r.id]));
+
+                // Bonus non encore utilisés : une seule requête pour tous.
+                const bonusParEtudiant = new Map();
+                if (appliquerBonus && etus.rows.length > 0) {
+                    const b = await pool.query(
+                        `SELECT etudiant_id, COALESCE(SUM(valeur), 0) AS total FROM bonus_etudiants
+                         WHERE etudiant_id = ANY($1::int[]) AND module_id = $2 AND session_id IS NULL
+                         GROUP BY etudiant_id`,
+                        [etus.rows.map(r => r.id), module_id]
+                    );
+                    for (const r of b.rows) bonusParEtudiant.set(r.etudiant_id, parseFloat(r.total) || 0);
+                }
+
+                const ids = [], vals = [], mentions = [], avecBonus = [];
+                for (const note of valides) {
+                    const e_id = idParMatricule.get(String(note.matricule));
+                    if (!e_id) {
+                        skippedStudents.push({ matricule: note.matricule, reason: 'étudiant introuvable' });
+                        continue;
+                    }
                     let valeurFinale = normaliserNote(note.valeur);
-                    let bonusAjoutes = false;
-                    if (appliquerBonus) {
-                        const b = await pool.query(
-                            `SELECT COALESCE(SUM(valeur), 0) AS total FROM bonus_etudiants
-                             WHERE etudiant_id = $1 AND module_id = $2 AND session_id IS NULL`,
-                            [e_id, module_id]
-                        );
-                        const totalBonus = parseFloat(b.rows[0].total) || 0;
-                        if (totalBonus > 0) {
-                            valeurFinale = Math.min(20, Math.round((valeurFinale + totalBonus) * 100) / 100);
-                            bonusAjoutes = true;
-                        }
+                    const totalBonus = bonusParEtudiant.get(e_id) || 0;
+                    if (totalBonus > 0) {
+                        valeurFinale = Math.min(20, Math.round((valeurFinale + totalBonus) * 100) / 100);
+                        avecBonus.push(e_id);
                     }
-                    await pool.query(`
-                        INSERT INTO notes (etudiant_id, module_id, session_id, valeur, mention)
-                        VALUES ($1, $2, $3, $4, $5)
-                    `, [e_id, module_id, session_id, valeurFinale, note.mention || null]);
-                    if (bonusAjoutes) {
-                        // Bonus « consommés » : ils ne seront pas ajoutés une deuxième fois.
-                        await pool.query(
-                            `UPDATE bonus_etudiants SET session_id = $1
-                             WHERE etudiant_id = $2 AND module_id = $3 AND session_id IS NULL`,
-                            [session_id, e_id, module_id]
-                        );
-                    }
-                } else {
-                    skippedStudents.push({ matricule: note.matricule, reason: 'étudiant introuvable' });
+                    ids.push(e_id); vals.push(valeurFinale); mentions.push(note.mention || null);
+                }
+                if (ids.length > 0) {
+                    // Une seule requête pour enregistrer toutes les notes.
+                    await pool.query(
+                        `INSERT INTO notes (etudiant_id, module_id, session_id, valeur, mention)
+                         SELECT x.etudiant_id, $1, $2, x.valeur, x.mention
+                         FROM unnest($3::int[], $4::numeric[], $5::text[]) AS x(etudiant_id, valeur, mention)`,
+                        [module_id, session_id, ids, vals, mentions]
+                    );
+                }
+                if (avecBonus.length > 0) {
+                    // Bonus « consommés » : ils ne seront pas ajoutés une deuxième fois.
+                    await pool.query(
+                        `UPDATE bonus_etudiants SET session_id = $1
+                         WHERE etudiant_id = ANY($2::int[]) AND module_id = $3 AND session_id IS NULL`,
+                        [session_id, avecBonus, module_id]
+                    );
                 }
             }
         }
@@ -501,23 +521,32 @@ const updateGradeSession = async (req, res) => {
         }
 
         if (notes && notes.length > 0) {
-            for (const note of notes) {
-                if (!note.matricule || note.valeur === undefined || note.valeur === null) continue;
-                const pEtu2 = [note.matricule];
-                const etudiantResult = await pool.query(`SELECT id FROM etudiants e WHERE e.matricule = $1${etabEtu(pEtu2, req.etablissementId)}`, pEtu2);
-                const e_id = etudiantResult.rows[0]?.id;
-                if (!e_id) continue;
-
-                const existing = await pool.query(
-                    `SELECT id FROM notes WHERE session_id = $1 AND etudiant_id = $2`,
-                    [session_id, e_id]
-                );
-                if (existing.rows.length > 0) {
-                    await pool.query(`UPDATE notes SET valeur = $1, mention = $2 WHERE id = $3`, [normaliserNote(note.valeur), note.mention || null, existing.rows[0].id]);
-                } else {
+            const valides = notes.filter(n => n && n.matricule && n.valeur !== undefined && n.valeur !== null);
+            if (valides.length > 0) {
+                const pEtu2 = [valides.map(n => String(n.matricule))];
+                const etus = await pool.query(`SELECT e.id, e.matricule FROM etudiants e WHERE e.matricule = ANY($1::text[])${etabEtu(pEtu2, req.etablissementId)}`, pEtu2);
+                const idParMatricule = new Map(etus.rows.map(r => [String(r.matricule), r.id]));
+                const ids = [], vals = [], mentions = [];
+                for (const note of valides) {
+                    const e_id = idParMatricule.get(String(note.matricule));
+                    if (!e_id) continue;
+                    ids.push(e_id); vals.push(normaliserNote(note.valeur)); mentions.push(note.mention || null);
+                }
+                if (ids.length > 0) {
+                    // Mise à jour des notes déjà présentes (une requête)…
                     await pool.query(
-                        `INSERT INTO notes (etudiant_id, module_id, session_id, valeur, mention) VALUES ($1, $2, $3, $4, $5)`,
-                        [e_id, session.module_id, session_id, normaliserNote(note.valeur), note.mention || null]
+                        `UPDATE notes n SET valeur = x.valeur, mention = x.mention
+                         FROM unnest($2::int[], $3::numeric[], $4::text[]) AS x(etudiant_id, valeur, mention)
+                         WHERE n.session_id = $1 AND n.etudiant_id = x.etudiant_id`,
+                        [session_id, ids, vals, mentions]
+                    );
+                    // …puis ajout de celles qui n'existaient pas (une requête).
+                    await pool.query(
+                        `INSERT INTO notes (etudiant_id, module_id, session_id, valeur, mention)
+                         SELECT x.etudiant_id, $2, $1, x.valeur, x.mention
+                         FROM unnest($3::int[], $4::numeric[], $5::text[]) AS x(etudiant_id, valeur, mention)
+                         WHERE NOT EXISTS (SELECT 1 FROM notes n WHERE n.session_id = $1 AND n.etudiant_id = x.etudiant_id)`,
+                        [session_id, session.module_id, ids, vals, mentions]
                     );
                 }
             }
